@@ -20,8 +20,10 @@ function device() {
     record: null as string | null,
     entry: null as string | null,
     database: null as string | null,
+    aside: [] as string[],
     enrolled: true,
     cancels: false,
+    closed: 0,
   };
   const ports: KeyPorts = {
     random: async (bytes) => new Uint8Array(randomBytes(bytes)),
@@ -30,10 +32,10 @@ function device() {
       const iv = randomBytes(12);
       const cipher = createCipheriv("aes-256-gcm", key, iv);
       const body = Buffer.concat([cipher.update(data), cipher.final()]);
-      return Buffer.concat([iv, body, cipher.getAuthTag()]).toString("base64");
+      return Buffer.concat([iv, body, cipher.getAuthTag()]).toString("hex");
     },
     unseal: async (key, sealed) => {
-      const all = Buffer.from(sealed, "base64");
+      const all = Buffer.from(sealed, "hex");
       const decipher = createDecipheriv(
         "aes-256-gcm",
         key,
@@ -53,10 +55,9 @@ function device() {
     },
     biometrics: {
       available: () => state.enrolled,
+      // As the adapter promises: an old entry stays when saving fails
       save: async (value) => {
         if (state.cancels) throw new Error("Cancelled");
-        // As on iOS: an entry is not simply overwritten
-        if (state.entry !== null) throw new Error("Exists");
         state.entry = value;
       },
       load: async () => {
@@ -67,11 +68,17 @@ function device() {
     },
     database: {
       exists: async () => state.database !== null,
-      delete: async () => void (state.database = null),
+      setAside: async () => {
+        state.aside.push(state.database!);
+        state.database = null;
+      },
     },
   };
   // Stands for the encrypted file: remembers the key it was made with
-  const create = async (key: string) => void (state.database = key);
+  const create = async (key: string) => {
+    state.database = key;
+    return { close: async () => void state.closed++ };
+  };
   return { state, ports, vault: new KeyVault(ports), create };
 }
 
@@ -117,6 +124,8 @@ describe("KeyVault", () => {
     const second = await vault.prepareSetup();
     const done = await second.confirm(second.recoveryKey, create);
     expect(state.database).toBe(done!.key);
+    // Nothing is deleted
+    expect(state.aside).toHaveLength(1);
     expect(await vault.status()).toBe("locked");
   });
 
@@ -125,7 +134,7 @@ describe("KeyVault", () => {
     const first = await vault.prepareSetup();
     const second = await vault.prepareSetup();
     await first.confirm(first.recoveryKey, create);
-    const before = { ...state };
+    const before = structuredClone(state);
     await expect(second.confirm(second.recoveryKey, create)).rejects.toThrow(
       "locked",
     );
@@ -141,13 +150,108 @@ describe("KeyVault", () => {
     state[test.lost] = null;
     expect(await vault.status()).toBe(test.status);
     await expect(vault.prepareSetup()).rejects.toThrow(test.status);
-    await expect(vault.unlockWithBiometrics()).rejects.toThrow(test.status);
+    await expect(vault.unlockWithRecoveryKey("")).rejects.toThrow(test.status);
+  });
+
+  it("opens with the biometrics without its record, and renews it", async () => {
+    const { state, vault, key } = await setUp();
+    state.record = null;
+    expect(await vault.unlockWithBiometrics()).toEqual({ key });
+
+    const renewal = await vault.prepareNewRecoveryKey(key);
+    const open = async (with_: string) => {
+      if (with_ !== state.database) throw new Error("Wrong key");
+      return "open";
+    };
+    expect(await renewal.confirm("", open)).toBeNull();
+    expect(await renewal.confirm(renewal.recoveryKey, open)).toEqual({
+      database: "open",
+    });
+    expect(await vault.status()).toBe("locked");
+    expect(
+      await vault.unlockWithRecoveryKey(renewal.recoveryKey),
+    ).toMatchObject({ key });
+  });
+
+  it("writes no record for a key that does not open", async () => {
+    const { state, vault } = await setUp();
+    state.record = null;
+    const renewal = await vault.prepareNewRecoveryKey("0".repeat(64));
+    await expect(
+      renewal.confirm(renewal.recoveryKey, async () => {
+        throw new Error("Wrong key");
+      }),
+    ).rejects.toThrow("Wrong key");
+    expect(state.record).toBeNull();
+  });
+
+  it("creates no database if it cannot read what it encrypts", async () => {
+    const { state, ports, vault, create } = device();
+    ports.unseal = async () => {
+      throw new TypeError("Cannot cast to ByteArray");
+    };
+    const setup = await vault.prepareSetup();
+    await expect(setup.confirm(setup.recoveryKey, create)).rejects.toThrow(
+      "ByteArray",
+    );
+    expect(state).toMatchObject({ record: null, database: null });
+  });
+
+  it("does not call the right recovery key wrong on a broken device", async () => {
+    const { ports, vault, recoveryKey } = await setUp();
+    ports.unseal = async () => {
+      throw new Error("Broken");
+    };
+    await expect(vault.unlockWithRecoveryKey(recoveryKey)).rejects.toThrow(
+      "Broken",
+    );
+  });
+
+  it("does not hand out the key of an earlier installation", async () => {
+    const { state, vault, recoveryKey, key } = await setUp();
+    state.entry = "f".repeat(64);
+    expect(await vault.unlockWithBiometrics()).toEqual({
+      key: null,
+      reason: "none",
+    });
+    await vault.unlockWithRecoveryKey(recoveryKey);
+    expect(await vault.unlockWithBiometrics()).toEqual({ key });
+  });
+
+  it("closes the database if the setup fails at the end", async () => {
+    const { state, ports, vault, create } = device();
+    const write = ports.record.write;
+    ports.record.write = async (value) => {
+      if (value.includes('"ready":true')) throw new Error("Disk full");
+      await write(value);
+    };
+    const setup = await vault.prepareSetup();
+    await expect(setup.confirm(setup.recoveryKey, create)).rejects.toThrow(
+      "Disk full",
+    );
+    expect(state.closed).toBe(1);
+    expect(await vault.status()).toBe("new");
+  });
+
+  it("lets the recovery key work while a prompt hangs", async () => {
+    const { ports, vault, recoveryKey, key } = await setUp();
+    ports.biometrics.load = () => new Promise(() => {});
+    void vault.unlockWithBiometrics();
+    expect(await vault.unlockWithRecoveryKey(recoveryKey)).toMatchObject({
+      key,
+    });
   });
 
   it("does not take a damaged record for a new device", async () => {
     const { state, vault } = await setUp();
     state.record = "{";
     expect(await vault.status()).toBe("record-missing");
+  });
+
+  it("starts over if the first record was only half written", async () => {
+    const { state, vault } = device();
+    state.record = '{"version":1,';
+    expect(await vault.status()).toBe("new");
   });
 
   it("needs the recovery key once the biometrics changed", async () => {
@@ -159,7 +263,10 @@ describe("KeyVault", () => {
     });
     // Typed by hand: small letters, spaces
     const typed = recoveryKey.toLowerCase().replaceAll("-", " ");
-    expect(await vault.unlockWithRecoveryKey(typed)).toEqual({ key });
+    expect(await vault.unlockWithRecoveryKey(typed)).toEqual({
+      key,
+      biometrics: true,
+    });
     expect(await vault.unlockWithBiometrics()).toEqual({ key });
   });
 
@@ -182,14 +289,23 @@ describe("KeyVault", () => {
     expect(phone.state.entry).toBeNull();
     expect(await phone.vault.unlockWithRecoveryKey(setup.recoveryKey)).toEqual({
       key: done!.key,
+      biometrics: false,
     });
   });
 
-  it("opens with the recovery key when saving is cancelled", async () => {
-    const { state, vault, key, recoveryKey } = await setUp();
-    state.cancels = true;
-    expect(await vault.unlockWithRecoveryKey(recoveryKey)).toEqual({ key });
-  });
+  it.each(["cancels", "locked out"])(
+    "keeps the working entry when saving %s",
+    async (why) => {
+      const { state, vault, key, recoveryKey } = await setUp();
+      if (why === "cancels") state.cancels = true;
+      else state.enrolled = false;
+      expect(await vault.unlockWithRecoveryKey(recoveryKey)).toEqual({
+        key,
+        biometrics: false,
+      });
+      expect(state.entry).toBe(key);
+    },
+  );
 
   it("refuses a mistyped and a foreign recovery key", async () => {
     const { vault, recoveryKey } = await setUp();
@@ -269,6 +385,23 @@ describe("opening and closing", () => {
     expect(third).not.toBe(first);
     expect(fourth).toBe(third);
     expect(opened).toBe(2);
+  });
+
+  it("opens again after closing failed", async () => {
+    const get = openOnce(
+      async () =>
+        new Database({
+          exec: async () => {},
+          run: async () => 0,
+          all: async () => [],
+          close: async () => {
+            throw new Error("Busy");
+          },
+        }),
+    );
+    const first = await get("local", "a");
+    await expect(first.close()).rejects.toThrow("Busy");
+    expect(await get("local", "a")).not.toBe(first);
   });
 
   it("tries again after a failed opening", async () => {

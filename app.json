@@ -81,7 +81,10 @@
         }
       ],
       ["expo-sqlite", { "useSQLCipher": true }],
-      "expo-secure-store"
+      [
+        "expo-secure-store",
+        { "faceIDPermission": "DÆX nutzt Face ID, um deine Aufgaben zu entsperren." }
+      ]
     ],
     "experiments": {
       "typedRoutes": true,

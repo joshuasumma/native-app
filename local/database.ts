@@ -22,6 +22,7 @@ export interface SqlConnection {
 export class Database {
   private last: Promise<unknown> = Promise.resolve();
   private closing: Promise<void> | null = null;
+  private readonly closeListeners: (() => void)[] = [];
 
   constructor(private readonly connection: SqlConnection) {}
 
@@ -29,10 +30,17 @@ export class Database {
     return this.closing !== null;
   }
 
+  /** Runs `listener` once the database has been closed, or failed to */
+  onClose(listener: () => void) {
+    this.closeListeners.push(listener);
+  }
+
   /** For locking: after what is running, and nothing afterwards */
   close(): Promise<void> {
     if (!this.closing) {
-      this.closing = this.last.then(() => this.connection.close());
+      this.closing = this.last
+        .then(() => this.connection.close())
+        .finally(() => this.closeListeners.forEach((listener) => listener()));
       this.last = this.closing.catch(() => {});
     }
     return this.closing;

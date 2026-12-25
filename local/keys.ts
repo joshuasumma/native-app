@@ -15,10 +15,13 @@ import {
 export interface KeyPorts {
   random(bytes: number): Promise<Uint8Array>;
   sha256(data: Uint8Array): Promise<Uint8Array>;
-  /** AES-256-GCM; unseal throws on the wrong key */
+  /** AES-256-GCM, the result as text; unseal throws on the wrong key */
   seal(key: Uint8Array, data: Uint8Array): Promise<string>;
   unseal(key: Uint8Array, sealed: string): Promise<Uint8Array>;
-  /** Survives as long as the database does, holds nothing readable */
+  /**
+   * Lies next to the database, so that backups take both or neither. Holds
+   * nothing readable.
+   */
   record: {
     read(): Promise<string | null>;
     write(value: string): Promise<void>;
@@ -26,13 +29,15 @@ export interface KeyPorts {
   /** The entry only biometrics open */
   biometrics: {
     available(): boolean;
+    /** Replaces the entry; if it fails, a usable old one should stay */
     save(value: string): Promise<void>;
     load(): Promise<string | null>;
     remove(): Promise<void>;
   };
   database: {
     exists(): Promise<boolean>;
-    delete(): Promise<void>;
+    /** Out of the way, without deleting anything */
+    setAside(): Promise<void>;
   };
 }
 
@@ -40,7 +45,8 @@ export type VaultStatus =
   // Nothing yet, or a setup that was not finished
   | "new"
   | "locked"
-  // Both need a restore from a backup; nothing is created over them
+  // Nothing is created over either. Without its record the biometrics may still
+  // open the database; otherwise only a backup helps
   | "database-missing"
   | "record-missing";
 
@@ -51,7 +57,8 @@ export type BiometricUnlock =
   | { key: null; reason: "none" | "failed" };
 
 export type RecoveryUnlock =
-  | { key: string }
+  // biometrics: whether they open the database from now on
+  | { key: string; biometrics: boolean }
   // typo: cannot be a recovery key; wrong: not the one of this database
   | { key: null; reason: "typo" | "wrong" };
 
@@ -61,6 +68,9 @@ interface VaultRecord {
   ready: boolean;
   // The database key, encrypted with the recovery key
   sealed: string;
+  // Hashes, to tell a wrong recovery key or a stale entry from a broken device
+  keyCheck: string;
+  secretCheck: string;
 }
 
 const KEY_BYTES = 32;
@@ -68,19 +78,29 @@ const KEY_BYTES = 32;
 const toHex = (bytes: Uint8Array) =>
   Array.from(bytes, (byte) => byte.toString(16).padStart(2, "0")).join("");
 
+const fromHex = (hex: string) =>
+  new Uint8Array(hex.match(/../g)!.map((byte) => parseInt(byte, 16)));
+
 const isKey = (value: string | null): value is string =>
   value !== null && /^[0-9a-f]{64}$/.test(value);
 
-const parseRecord = (text: string): VaultRecord | null => {
+const parseRecord = (text: string | null): VaultRecord | null => {
   try {
-    const record = JSON.parse(text);
-    return record?.version === 1 && typeof record.sealed === "string"
+    const record = JSON.parse(text ?? "null");
+    const complete = [record?.sealed, record?.keyCheck, record?.secretCheck];
+    return record?.version === 1 &&
+      complete.every((value) => typeof value === "string")
       ? record
       : null;
   } catch {
     return null;
   }
 };
+
+/** What needs closing again if the setup fails after opening */
+interface Closable {
+  close(): Promise<void>;
+}
 
 export class KeyVault {
   private last: Promise<unknown> = Promise.resolve();
@@ -92,9 +112,10 @@ export class KeyVault {
       this.ports.record.read(),
       this.ports.database.exists(),
     ]);
-    if (text === null) return exists ? "record-missing" : "new";
     const record = parseRecord(text);
-    if (!record) return "record-missing";
+    // Without a database nothing can be lost, e.g. after a first write that
+    // stopped halfway
+    if (!record) return exists ? "record-missing" : "new";
     if (!record.ready) return "new";
     return exists ? "locked" : "database-missing";
   }
@@ -105,50 +126,90 @@ export class KeyVault {
    */
   async prepareSetup() {
     await this.demand("new");
-    const secret = await this.ports.random(RECOVERY_SECRET_BYTES);
-    const recoveryKey = await formatRecoveryKey(secret, this.ports.sha256);
+    const { recoveryKey, secret, matches } = await this.newRecoveryKey();
 
     return {
       recoveryKey,
       /** Null if `typed` is not the recovery key shown */
-      confirm: <T>(
+      confirm: <T extends Closable>(
         typed: string,
         createDatabase: (key: string) => Promise<T>,
-      ): Promise<{ key: string; database: T } | null> =>
+      ): Promise<{ key: string; database: T; biometrics: boolean } | null> =>
         this.oneAtATime(async () => {
-          const parsed = await parseRecoveryKey(typed, this.ports.sha256);
-          if (!parsed || toHex(parsed) !== toHex(secret)) return null;
+          if (!(await matches(typed))) return null;
           await this.demand("new");
 
           const bytes = await this.ports.random(KEY_BYTES);
           const key = toHex(bytes);
-          const sealed = await this.ports.seal(
-            await this.wrapKey(secret),
-            bytes,
-          );
-          await this.write({ version: 1, ready: false, sealed });
-          // Empty, from a setup that stopped here: its key is gone
+          const record = await this.sealRecord(secret, bytes);
+          // One of an earlier installation would hold another key
+          await this.ports.biometrics.remove().catch(() => {});
+          await this.write({ ...record, ready: false });
+          // From a setup that stopped here
           if (await this.ports.database.exists()) {
-            await this.ports.database.delete();
+            await this.ports.database.setAside();
           }
           const database = await createDatabase(key);
-          await this.write({ version: 1, ready: true, sealed });
-          await this.remember(key);
-          return { key, database };
+          try {
+            await this.write({ ...record, ready: true });
+          } catch (error) {
+            await database.close().catch(() => {});
+            throw error;
+          }
+          return { key, database, biometrics: await this.remember(key) };
         }),
     };
   }
 
-  unlockWithBiometrics(): Promise<BiometricUnlock> {
-    return this.oneAtATime(async () => {
-      await this.demand("locked");
-      try {
-        const key = await this.ports.biometrics.load();
-        return isKey(key) ? { key } : { key: null, reason: "none" };
-      } catch {
-        return { key: null, reason: "failed" };
-      }
-    });
+  /**
+   * For a lost record, with the key from the biometrics: a new recovery key.
+   * `openDatabase` has to fail if the key is not the database's.
+   */
+  async prepareNewRecoveryKey(key: string) {
+    await this.demand("record-missing");
+    const { recoveryKey, secret, matches } = await this.newRecoveryKey();
+
+    return {
+      recoveryKey,
+      confirm: <T>(
+        typed: string,
+        openDatabase: (key: string) => Promise<T>,
+      ): Promise<{ database: T } | null> =>
+        this.oneAtATime(async () => {
+          if (!(await matches(typed))) return null;
+          await this.demand("record-missing");
+          const database = await openDatabase(key);
+          const record = await this.sealRecord(secret, fromHex(key));
+          await this.write({ ...record, ready: true });
+          return { database };
+        }),
+    };
+  }
+
+  /**
+   * Not in the queue: a prompt that never returns must not keep the recovery
+   * key from working.
+   */
+  async unlockWithBiometrics(): Promise<BiometricUnlock> {
+    const status = await this.status();
+    const lostRecord =
+      status === "record-missing" && (await this.ports.database.exists());
+    if (status !== "locked" && !lostRecord) {
+      throw new Error(`Not possible now: the vault is ${status}`);
+    }
+    let key: string | null;
+    try {
+      key = await this.ports.biometrics.load();
+    } catch {
+      return { key: null, reason: "failed" };
+    }
+    if (!isKey(key)) return { key: null, reason: "none" };
+    // Without the record, opening the database is the only check
+    const record = parseRecord(await this.ports.record.read());
+    if (record && record.keyCheck !== (await this.check("key", fromHex(key)))) {
+      return { key: null, reason: "none" };
+    }
+    return { key };
   }
 
   /** Also puts the key behind the biometrics again, e.g. a new fingerprint */
@@ -157,43 +218,88 @@ export class KeyVault {
       await this.demand("locked");
       const secret = await parseRecoveryKey(typed, this.ports.sha256);
       if (!secret) return { key: null, reason: "typo" };
-      const record = parseRecord((await this.ports.record.read())!)!;
-      let key: string;
-      try {
-        const wrapKey = await this.wrapKey(secret);
-        key = toHex(await this.ports.unseal(wrapKey, record.sealed));
-      } catch {
+      const record = parseRecord(await this.ports.record.read())!;
+      if (record.secretCheck !== (await this.check("secret", secret))) {
         return { key: null, reason: "wrong" };
       }
-      await this.remember(key);
-      return { key };
+      // It is the right one: a failure from here on is the device's
+      const wrapKey = await this.wrapKey(secret);
+      const bytes = await this.ports.unseal(wrapKey, record.sealed);
+      if (record.keyCheck !== (await this.check("key", bytes))) {
+        throw new Error("The stored database key is damaged");
+      }
+      const key = toHex(bytes);
+      return { key, biometrics: await this.remember(key) };
     });
+  }
+
+  /** To try again after the biometrics could not be set up */
+  enableBiometrics(key: string): Promise<boolean> {
+    return this.oneAtATime(() => this.remember(key));
   }
 
   /**
    * Best effort: without biometrics, or if the user cancels, the recovery key
-   * keeps opening the database. An old entry never stays: iOS cannot overwrite
-   * one of other biometrics, and keeps them when the app is removed.
+   * keeps opening the database. Where they cannot be used now, e.g. locked
+   * after too many tries, the entry stays as it is.
    */
-  private async remember(key: string) {
+  private async remember(key: string): Promise<boolean> {
     try {
-      await this.ports.biometrics.remove();
-      if (this.ports.biometrics.available()) {
-        await this.ports.biometrics.save(key);
-      }
+      if (!this.ports.biometrics.available()) return false;
+      await this.ports.biometrics.save(key);
+      return true;
     } catch {
-      // Asked again after the next unlock with the recovery key
+      return false;
     }
+  }
+
+  private async newRecoveryKey() {
+    const secret = await this.ports.random(RECOVERY_SECRET_BYTES);
+    const recoveryKey = await formatRecoveryKey(secret, this.ports.sha256);
+    const matches = async (typed: string) => {
+      const parsed = await parseRecoveryKey(typed, this.ports.sha256);
+      return parsed !== null && toHex(parsed) === toHex(secret);
+    };
+    return { recoveryKey, secret, matches };
+  }
+
+  /** Opened again right away: nothing is stored that would not open */
+  private async sealRecord(secret: Uint8Array, key: Uint8Array) {
+    const wrapKey = await this.wrapKey(secret);
+    const sealed = await this.ports.seal(wrapKey, key);
+    const opened = await this.ports.unseal(wrapKey, sealed);
+    if (toHex(opened) !== toHex(key)) {
+      throw new Error("This device cannot read what it encrypts");
+    }
+    return {
+      version: 1 as const,
+      sealed,
+      keyCheck: await this.check("key", key),
+      secretCheck: await this.check("secret", secret),
+    };
   }
 
   /** The recovery secret is random, so no slow key derivation is needed */
   private wrapKey(secret: Uint8Array) {
-    const label = Array.from("daex:database-key:v1\0", (c) => c.charCodeAt(0));
-    return this.ports.sha256(new Uint8Array([...label, ...secret]));
+    return this.hash("database-key", secret);
   }
 
-  private write(record: VaultRecord) {
-    return this.ports.record.write(JSON.stringify(record));
+  private async check(of: "key" | "secret", data: Uint8Array) {
+    return toHex(await this.hash(`${of}-check`, data));
+  }
+
+  private hash(label: string, data: Uint8Array) {
+    const prefix = Array.from(`daex:${label}:v1\0`, (c) => c.charCodeAt(0));
+    return this.ports.sha256(new Uint8Array([...prefix, ...data]));
+  }
+
+  /** Read back: the record is all that the recovery key has to work with */
+  private async write(record: VaultRecord) {
+    const text = JSON.stringify(record);
+    await this.ports.record.write(text);
+    if ((await this.ports.record.read()) !== text) {
+      throw new Error("The key record was not stored");
+    }
   }
 
   private async demand(wanted: VaultStatus) {

@@ -16,19 +16,25 @@ export function openOnce(
   return async function get(name: string, key: string): Promise<Database> {
     const entry = opened.get(name);
     if (!entry) {
-      const database = open(name, key);
-      opened.set(name, { key, database });
+      const added = { key, database: open(name, key) };
+      opened.set(name, added);
+      // The key goes with it: locking must not leave it in memory
+      const forget = () => {
+        if (opened.get(name) === added) opened.delete(name);
+      };
       try {
-        return await database;
+        const database = await added.database;
+        database.onClose(forget);
+        return database;
       } catch (error) {
-        opened.delete(name);
+        forget();
         throw error;
       }
     }
     const database = await entry.database;
     if (database.isClosed) {
-      await database.close();
-      if (opened.get(name) === entry) opened.delete(name);
+      // A failed close must not block opening for good
+      await database.close().catch(() => {});
       return get(name, key);
     }
     if (entry.key !== key) throw new Error("Not the key of this database");
