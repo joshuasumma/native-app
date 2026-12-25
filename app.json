@@ -13,7 +13,6 @@
       "infoPlist": {
         "ITSAppUsesNonExemptEncryption": false,
         "CFBundleLocalizations": ["de", "en", "es", "fr", "it"],
-        "WKAppBoundDomains": ["daex.app"],
         "NSCameraUsageDescription": "DÆX benötigt Kamerazugriff, um Notizblock-Seiten zu scannen und daraus Aufgaben zu erstellen.",
         "NSPhotoLibraryUsageDescription": "DÆX benötigt Zugriff auf deine Fotos, um vorhandene Bilder für den Aufgaben-Import zu nutzen.",
         "NSMicrophoneUsageDescription": "DÆX benötigt Mikrofonzugriff, um gesprochene Aufgaben zu transkribieren."

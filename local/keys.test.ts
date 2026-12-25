@@ -52,6 +52,10 @@ function device() {
     record: {
       read: async () => state.record,
       write: async (value) => void (state.record = value),
+      setAside: async () => {
+        if (state.record !== null) state.aside.push(state.record);
+        state.record = null;
+      },
     },
     biometrics: {
       available: () => state.enrolled,
@@ -240,6 +244,24 @@ describe("KeyVault", () => {
     expect(await vault.unlockWithRecoveryKey(recoveryKey)).toMatchObject({
       key,
     });
+  });
+
+  it("starts over without deleting, only when nothing else opens", async () => {
+    const { state, vault } = await setUp();
+    await expect(vault.startOver()).rejects.toThrow("locked");
+
+    const record = state.record;
+    state.record = null;
+    const database = state.database;
+    await vault.startOver();
+    expect(await vault.status()).toBe("new");
+    expect(state.aside).toEqual([database]);
+    // The biometrics entry is only replaced by the next setup
+    expect(state.entry).not.toBeNull();
+
+    state.record = record;
+    await vault.startOver();
+    expect(state.aside).toEqual([database, record]);
   });
 
   it("does not take a damaged record for a new device", async () => {

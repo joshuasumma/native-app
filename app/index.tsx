@@ -1,43 +1,9 @@
-import React, { useEffect, useRef, useState } from "react";
-import NetInfo from "@react-native-community/netinfo";
+import React from "react";
 import { DaexWebView } from "@/components/DaexWebView";
-import { OfflineScreen } from "@/components/OfflineScreen";
-
-const URL = process.env.EXPO_PUBLIC_API_URL || "https://daex.app";
+import { LocalGate } from "@/components/LocalGate";
 
 export default function Index() {
-  const [isOnline, setIsOnline] = useState(true);
-  const [webKey, setWebKey] = useState(0);
-  const FORCE_OFFLINE = false; // <-- for testing
-
-  useEffect(() => {
-    const unsub = NetInfo.addEventListener((state) => {
-      const online = Boolean(state.isInternetReachable ?? state.isConnected);
-      setIsOnline(online);
-    });
-    return () => unsub();
-  }, []);
-
-  useEffect(() => {
-    if (!isOnline) return;
-    setWebKey((k) => k + 1);
-  }, [isOnline]);
-
-  const retry = () => {
-    NetInfo.fetch().then((s) => {
-      const online = Boolean(s.isInternetReachable ?? s.isConnected);
-      setIsOnline(online);
-      if (online) setWebKey((k) => k + 1);
-    });
-  };
-
-  if (FORCE_OFFLINE || !isOnline) return <OfflineScreen onRetry={retry} />;
-
   return (
-    <DaexWebView
-      key={webKey}
-      url={URL}
-      onLoadError={() => setIsOnline(false)}
-    />
+    <LocalGate>{(gateway) => <DaexWebView gateway={gateway} />}</LocalGate>
   );
 }

@@ -25,6 +25,8 @@ export interface KeyPorts {
   record: {
     read(): Promise<string | null>;
     write(value: string): Promise<void>;
+    /** Out of the way, without deleting anything */
+    setAside(): Promise<void>;
   };
   /** The entry only biometrics open */
   biometrics: {
@@ -159,6 +161,23 @@ export class KeyVault {
           return { key, database, biometrics: await this.remember(key) };
         }),
     };
+  }
+
+  /**
+   * The way on when the database cannot be opened any more. Both files stay
+   * under another name; the next start sets up anew.
+   */
+  startOver(): Promise<void> {
+    return this.oneAtATime(async () => {
+      const status = await this.status();
+      if (status !== "database-missing" && status !== "record-missing") {
+        throw new Error(`Not possible now: the vault is ${status}`);
+      }
+      if (await this.ports.database.exists()) {
+        await this.ports.database.setAside();
+      }
+      await this.ports.record.setAside();
+    });
   }
 
   /**

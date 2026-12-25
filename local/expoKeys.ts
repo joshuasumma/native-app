@@ -73,6 +73,12 @@ export function deviceKeyVault(
         next.write(value);
         await next.move(file(record), { overwrite: true });
       },
+      setAside: async () => {
+        for (const name of [record, `${record}.new`]) {
+          const found = file(name);
+          if (found.exists) found.rename(`${name}.old-${Date.now()}`);
+        }
+      },
     },
     biometrics: {
       available: () => SecureStore.canUseBiometricAuthentication(),

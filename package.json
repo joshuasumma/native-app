@@ -9,7 +9,9 @@
     "ios": "expo run:ios",
     "web": "expo start --web",
     "lint": "expo lint",
-    "test": "vitest run"
+    "test": "vitest run",
+    "build:web": "node ./scripts/build-web.js",
+    "postinstall": "node ./scripts/patch-webview.js"
   },
   "dependencies": {
     "@expo/vector-icons": "^15.0.3",
@@ -22,6 +24,7 @@
     "daex-core": "file:vendor/daex-core-0.2.1.tgz",
     "expo": "~57.0.30",
     "expo-apple-authentication": "~57.0.2",
+    "expo-asset": "~57.0.20",
     "expo-build-properties": "~57.0.22",
     "expo-calendar": "~57.0.5",
     "expo-constants": "^57.0.8",
