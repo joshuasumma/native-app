@@ -100,7 +100,7 @@ export function DaexWebView({ gateway }: { gateway: LocalGateway }) {
 
   return (
     <SafeAreaView
-      style={{ flex: 1, backgroundColor: "#151718" }}
+      style={{ flex: 1 }}
       edges={
         ["top", "left", "right", Platform.OS !== "ios" && "bottom"].filter(
           Boolean,
