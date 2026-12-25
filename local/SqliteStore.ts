@@ -28,8 +28,11 @@ const FIELDS = [
 type TaskRow = Omit<TaskFields, "dueDate"> & {
   id: string;
   dueDate: string | null;
+  ownerId: string;
   createdAt: string;
   updatedAt: string;
+  archiveType: "COMPLETED" | "DELETED" | null;
+  archivedAt: string | null;
 };
 
 interface SubtaskRow {
@@ -57,6 +60,37 @@ const columnsOf = (fields: Partial<TaskFields>) => {
   const names = FIELDS.filter((name) => fields[name] !== undefined);
   return { names, values: names.map((name) => toSql(fields[name]!)) };
 };
+
+export type ArchiveType = "COMPLETED" | "DELETED";
+
+/** A task with what the interface shows besides what the core decides on */
+export interface TaskRecord {
+  id: string;
+  ownerId: string;
+  fields: TaskFields;
+  createdAt: Date;
+  updatedAt: Date;
+  // Null while the task is neither finished nor in the trash
+  archive: { type: ArchiveType; at: Date } | null;
+}
+
+export interface SubtaskRecord {
+  id: string;
+  text: string;
+  isFinished: boolean;
+  createdAt: Date;
+}
+
+const toRecord = (row: TaskRow): TaskRecord => ({
+  id: row.id,
+  ownerId: row.ownerId,
+  fields: toFields(row),
+  createdAt: new Date(row.createdAt),
+  updatedAt: new Date(row.updatedAt),
+  archive: row.archiveType
+    ? { type: row.archiveType, at: new Date(row.archivedAt!) }
+    : null,
+});
 
 export interface SqliteStoreOptions {
   workspaceId: string;
@@ -201,6 +235,65 @@ export class SqliteStore implements DaexStore {
         [this.workspaceId],
       );
       return setting?.value ?? this.timeZone;
+    });
+  }
+
+  /** Everything that is neither finished nor deleted, oldest first */
+  listTasks(userId: string): Promise<TaskRecord[]> {
+    return this.database.use(async (db) => {
+      const rows = await db.all<TaskRow>(
+        `SELECT * FROM tasks
+         WHERE workspaceId = ? AND ownerId = ? AND archiveType IS NULL
+         ORDER BY createdAt, rowid`,
+        [this.workspaceId, userId],
+      );
+      return rows.map(toRecord);
+    });
+  }
+
+  /** One task, open or archived */
+  findTask(userId: string, taskId: string): Promise<TaskRecord | null> {
+    return this.database.use(async (db) => {
+      const [row] = await db.all<TaskRow>(
+        `SELECT * FROM tasks
+         WHERE id = ? AND workspaceId = ? AND ownerId = ?`,
+        [taskId, this.workspaceId, userId],
+      );
+      return row ? toRecord(row) : null;
+    });
+  }
+
+  /** Finished or deleted tasks, the latest first */
+  listArchive(
+    userId: string,
+    type: ArchiveType,
+    { offset, limit }: { offset: number; limit: number },
+  ): Promise<TaskRecord[]> {
+    return this.database.use(async (db) => {
+      const rows = await db.all<TaskRow>(
+        `SELECT * FROM tasks
+         WHERE workspaceId = ? AND ownerId = ? AND archiveType = ?
+         ORDER BY archivedAt DESC, rowid DESC LIMIT ? OFFSET ?`,
+        [this.workspaceId, userId, type, limit, offset],
+      );
+      return rows.map(toRecord);
+    });
+  }
+
+  /** In order. Check the access to the task first */
+  listSubtasks(taskId: string): Promise<SubtaskRecord[]> {
+    return this.database.use(async (db) => {
+      const rows = await db.all<SubtaskRow & { createdAt: string }>(
+        `SELECT id, text, isFinished, createdAt FROM subtasks
+         WHERE taskId = ? AND workspaceId = ? ORDER BY createdAt, rowid`,
+        [taskId, this.workspaceId],
+      );
+      return rows.map((row) => ({
+        id: row.id,
+        text: row.text,
+        isFinished: row.isFinished === 1,
+        createdAt: new Date(row.createdAt),
+      }));
     });
   }
 
