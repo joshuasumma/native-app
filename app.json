@@ -79,7 +79,9 @@
             "extraProguardRules": "-keep class app.daex.taskplayer.** { *; }"
           }
         }
-      ]
+      ],
+      ["expo-sqlite", { "useSQLCipher": true }],
+      "expo-secure-store"
     ],
     "experiments": {
       "typedRoutes": true,

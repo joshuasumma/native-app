@@ -44,3 +44,6 @@ app-example
 
 # build output of local modules
 modules/*/android/build/
+
+# built from daex-frontend
+assets/web/
