@@ -5,13 +5,20 @@ import { File } from "expo-file-system";
 import * as SecureStore from "expo-secure-store";
 import * as SQLite from "expo-sqlite";
 import { useEffect, useRef, useState } from "react";
-import { Pressable, Text, View } from "react-native";
+import { Pressable, ScrollView, Text, View } from "react-native";
 import { WebView } from "react-native-webview";
 import * as core from "daex-core";
 
 const T0 = Date.now();
-const log = (name: string, value: unknown) =>
-  console.log(`SPIKE ${name}: ${typeof value === "string" ? value : JSON.stringify(value)}`);
+// Shown on the screen: a release build on the iPhone has no log to read
+let lines: string[] = [];
+let show: (lines: string[]) => void = () => {};
+const log = (name: string, value: unknown) => {
+  const line = `${name}: ${typeof value === "string" ? value : JSON.stringify(value)}`;
+  console.log(`SPIKE ${line}`);
+  lines = [...lines, line];
+  show(lines);
+};
 const attempt = async (name: string, run: () => unknown) => {
   try {
     log(name, (await run()) ?? "ok");
@@ -94,6 +101,8 @@ const PROBE = `
 
 export default function Spike() {
   const [html, setHtml] = useState<string>();
+  const [shown, setShown] = useState<string[]>([]);
+  show = setShown;
   const started = useRef(0);
   useEffect(() => {
     (async () => {
@@ -121,6 +130,11 @@ export default function Spike() {
       <Pressable onPress={key} style={{ padding: 16, backgroundColor: "#ddd" }}>
         <Text>Schluessel testen</Text>
       </Pressable>
+      <ScrollView style={{ flex: 1 }}>
+        <Text selectable style={{ fontSize: 11, padding: 8 }}>
+          {shown.join("\n")}
+        </Text>
+      </ScrollView>
       {html && (
         <WebView
           style={{ flex: 1 }}
@@ -129,6 +143,8 @@ export default function Spike() {
           injectedJavaScriptBeforeContentLoaded={PROBE}
           onMessage={(e) => {
             const { n, v } = JSON.parse(e.nativeEvent.data);
+            // The app's own bridge messages
+            if (!n) return;
             log(`page ${n} (+${Date.now() - started.current})`, v);
           }}
           onShouldStartLoadWithRequest={(r) => {

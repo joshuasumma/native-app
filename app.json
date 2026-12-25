@@ -1,6 +1,6 @@
 {
   "expo": {
-    "name": "DAEX",
+    "name": "DAEX Test",
     "slug": "daex",
     "version": "1.3.0",
     "orientation": "portrait",
@@ -9,19 +9,15 @@
     "userInterfaceStyle": "automatic",
     "ios": {
       "supportsTablet": true,
-      "bundleIdentifier": "app.daex",
+      "bundleIdentifier": "app.daex.spike",
       "infoPlist": {
         "ITSAppUsesNonExemptEncryption": false,
         "CFBundleLocalizations": ["de", "en", "es", "fr", "it"],
-        "WKAppBoundDomains": ["daex.app"],
         "NSCameraUsageDescription": "DÆX benötigt Kamerazugriff, um Notizblock-Seiten zu scannen und daraus Aufgaben zu erstellen.",
         "NSPhotoLibraryUsageDescription": "DÆX benötigt Zugriff auf deine Fotos, um vorhandene Bilder für den Aufgaben-Import zu nutzen.",
         "NSMicrophoneUsageDescription": "DÆX benötigt Mikrofonzugriff, um gesprochene Aufgaben zu transkribieren."
       },
-      "buildNumber": "1",
-      "associatedDomains": [
-        "webcredentials:daex.app"
-      ]
+      "buildNumber": "1"
     },
     "android": {
       "icon": "./assets/images/logo.png",
