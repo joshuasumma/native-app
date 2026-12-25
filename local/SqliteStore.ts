@@ -256,7 +256,13 @@ export class SqliteStore implements DaexStore {
     const now = this.now().toISOString();
     switch (change.action) {
       case "task.create": {
-        const { names, values } = columnsOf({ ...NEW_TASK, ...change.after });
+        // An undefined field must not replace the default
+        const given = Object.fromEntries(
+          Object.entries(change.after).filter(
+            ([, value]) => value !== undefined,
+          ),
+        );
+        const { names, values } = columnsOf({ ...NEW_TASK, ...given });
         await db.run(
           `INSERT INTO tasks
              (id, workspaceId, ownerId, createdAt, updatedAt, ${names.join()})

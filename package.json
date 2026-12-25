@@ -19,7 +19,7 @@
     "@react-navigation/bottom-tabs": "^7.4.0",
     "@react-navigation/elements": "^2.6.3",
     "@react-navigation/native": "^7.1.8",
-    "daex-core": "file:vendor/daex-core-0.2.0.tgz",
+    "daex-core": "file:vendor/daex-core-0.2.1.tgz",
     "expo": "~57.0.30",
     "expo-apple-authentication": "~57.0.2",
     "expo-build-properties": "~57.0.22",

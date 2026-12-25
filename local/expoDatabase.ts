@@ -41,7 +41,7 @@ export async function openEncryptedDatabase(
     });
     return database;
   } catch (error) {
-    await db.closeAsync();
+    await db.closeAsync().catch(() => {});
     throw error;
   }
 }

@@ -85,15 +85,27 @@ export function migrate(
         `The database (version ${version}) is from a newer app, update DAEX`,
       );
     }
-    // Off by default in SQLite
-    await connection.exec("PRAGMA foreign_keys = ON");
-    if (version === migrations.length) return;
-    if (version > 0) await backup(version);
-    for (let next = version; next < migrations.length; next++) {
-      await inTransaction(connection, async () => {
-        await connection.exec(migrations[next]);
-        await connection.exec(`PRAGMA user_version = ${next + 1}`);
-      });
+    try {
+      if (version === migrations.length) return;
+      if (version > 0) await backup(version);
+      // Off while the schema changes: rebuilding a table drops the old one,
+      // which would delete everything that refers to it
+      await connection.exec("PRAGMA foreign_keys = OFF");
+      for (let next = version; next < migrations.length; next++) {
+        await inTransaction(connection, async () => {
+          await connection.exec(migrations[next]);
+          const broken = await connection.all("PRAGMA foreign_key_check");
+          if (broken.length) {
+            throw new Error(
+              `Version ${next + 1} leaves rows without what they belong to`,
+            );
+          }
+          await connection.exec(`PRAGMA user_version = ${next + 1}`);
+        });
+      }
+    } finally {
+      // Off by default in SQLite
+      await connection.exec("PRAGMA foreign_keys = ON");
     }
   });
 }

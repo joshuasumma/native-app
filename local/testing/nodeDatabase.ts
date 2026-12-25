@@ -5,7 +5,10 @@ import { Database, SqlConnection } from "../database";
 
 /** For the tests: an unencrypted database in memory */
 export function memoryDatabase(): Database {
-  const db = new DatabaseSync(":memory:");
+  // Off as in SQLite on the device, Node alone has them on
+  const db = new DatabaseSync(":memory:", {
+    enableForeignKeyConstraints: false,
+  });
   const connection: SqlConnection = {
     exec: async (sql) => db.exec(sql),
     run: async (sql, params = []) =>

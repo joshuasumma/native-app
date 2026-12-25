@@ -46,7 +46,9 @@ export async function inTransaction<T>(
     await connection.exec("COMMIT");
     return result;
   } catch (error) {
-    await connection.exec("ROLLBACK");
+    // SQLite may have rolled back by itself, e.g. on a full disk: the first
+    // error is the one to report
+    await connection.exec("ROLLBACK").catch(() => {});
     throw error;
   }
 }

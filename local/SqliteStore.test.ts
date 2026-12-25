@@ -3,12 +3,16 @@ import {
   Actor,
   createSubtasks,
   createTasks,
+  deleteSubtasks,
   deleteTask,
   finishTask,
+  restoreTask,
+  updateSubtask,
   updateTask,
 } from "daex-core";
 import { describeStore } from "daex-core/dist/testing/storeContract";
 import { describe, expect, it } from "vitest";
+import { Database, SqlConnection } from "./database";
 import { migrate, MIGRATIONS } from "./migrations";
 import { SqliteStore, TRASH_DAYS } from "./SqliteStore";
 import { memoryDatabase } from "./testing/nodeDatabase";
@@ -83,7 +87,54 @@ describe("SqliteStore on the device", () => {
     const { store, load } = await withTask();
     const [done] = await store.commit(actor, finishTask(await load()));
     expect(done).toEqual({ taskId: "t1", archivedTaskId: "t1" });
+    const archived = (await store.loadArchivedTask("me", "t1"))!;
+    expect(await store.commit(actor, restoreTask(archived))).toEqual([
+      { taskId: "t1" },
+    ]);
+    expect((await load()).fields.title).toBe("Geheim");
   });
+
+  it.each(["another user", "another workspace"])(
+    "lets %s change nothing",
+    async (who) => {
+      const { database, store, clock, load } = await withTask();
+      await store.commit(
+        actor,
+        createSubtasks(await load(), [{ text: "A" }], {
+          now: clock.now,
+          newId: () => "s1",
+        }),
+      );
+      const task = await load();
+      const [writer, by] =
+        who === "another user"
+          ? [store, { ...actor, userId: "stranger" }]
+          : [new SqliteStore(database, { workspaceId: "other" }), actor];
+      const refused = async () => {
+        for (const changes of [
+          updateTask(task, { title: "X" }),
+          finishTask(task),
+          deleteTask(task),
+          createSubtasks(task, [{ text: "X" }], {
+            now: clock.now,
+            newId: () => "s2",
+          }),
+          updateSubtask(task, "s1", { text: "X" }),
+          deleteSubtasks(task, ["s1"]),
+        ]) {
+          await expect(writer.commit(by, changes)).rejects.toThrow();
+        }
+      };
+      await refused();
+      expect(await load()).toEqual(task);
+
+      await store.commit(actor, finishTask(task));
+      await expect(
+        writer.commit(by, restoreTask({ id: "t1", role: "OWNER" })),
+      ).rejects.toThrow();
+      expect(await store.loadTask("me", "t1")).toBeNull();
+    },
+  );
 
   it("empties the trash after 30 days, finished tasks never", async () => {
     const { database, store, clock, load } = await withTask();
@@ -168,7 +219,13 @@ describe("migrations", () => {
       db.exec(`INSERT INTO tasks VALUES
         ('old', 'local', 'me', 'Alt', NULL, 50, 50, NULL, 30, 'OPEN', 'OPEN',
          'OPEN', 'OPEN', NULL, '2026-12-25T10:00:00.000Z',
-         '2026-12-25T10:00:00.000Z', NULL, NULL)`),
+         '2026-12-25T10:00:00.000Z', NULL, NULL);
+        INSERT INTO subtasks VALUES
+          ('sub', 'local', 'old', 'Teil', 1, '2026-12-25T10:00:00.000Z');
+        INSERT INTO changes VALUES
+          (1, 'local', 'me', 'app', NULL, 'task.create', 'old', NULL,
+           '{"title":"Alt"}', '2026-12-25T10:00:00.000Z');
+        INSERT INTO settings VALUES ('local', 'timeZone', 'Asia/Tokyo')`),
     );
     await migrate(database, { backup: async () => {} });
     const store = new SqliteStore(database, { workspaceId: "local" });
@@ -176,6 +233,13 @@ describe("migrations", () => {
       title: "Alt",
       timeEffortMinutes: 30,
     });
+    expect((await store.loadTask("me", "old"))!.subtasks).toEqual([
+      { id: "sub", text: "Teil", isFinished: true },
+    ]);
+    expect(await store.getTimeZone()).toBe("Asia/Tokyo");
+    expect(
+      await database.use((db) => db.all("SELECT action FROM changes")),
+    ).toEqual([{ action: "task.create" }]);
   });
 
   const next = [...MIGRATIONS, "CREATE TABLE added (id TEXT)"];
@@ -215,10 +279,87 @@ describe("migrations", () => {
     await migrate(database, { backup: async () => {}, migrations: next });
   });
 
+  const withSubtask = async () => {
+    const { database, store, clock } = await setup();
+    await store.commit(
+      actor,
+      createTasks([{ title: "A" }], () => "t1"),
+    );
+    await store.commit(
+      actor,
+      createSubtasks((await store.loadTask("me", "t1"))!, [{ text: "Teil" }], {
+        now: clock.now,
+        newId: () => "s1",
+      }),
+    );
+    const subtasks = () =>
+      database.use((db) => db.all("SELECT id FROM subtasks"));
+    return { database, subtasks };
+  };
+
+  // How SQLite changes what ALTER TABLE cannot
+  const rebuild = (rows: string) => `
+    CREATE TABLE rebuilt (id TEXT PRIMARY KEY, title TEXT);
+    INSERT INTO rebuilt SELECT id, title FROM tasks ${rows};
+    DROP TABLE tasks;
+    ALTER TABLE rebuilt RENAME TO tasks`;
+
+  it("keeps the subtasks when a step rebuilds the tasks", async () => {
+    const { database, subtasks } = await withSubtask();
+    await migrate(database, {
+      backup: async () => {},
+      migrations: [...MIGRATIONS, rebuild("")],
+    });
+    expect(await subtasks()).toEqual([{ id: "s1" }]);
+  });
+
+  it("refuses a step that leaves subtasks without their task", async () => {
+    const { database, subtasks } = await withSubtask();
+    await expect(
+      migrate(database, {
+        backup: async () => {},
+        migrations: [...MIGRATIONS, rebuild("WHERE 0")],
+      }),
+    ).rejects.toThrow("without");
+    expect(await version(database)).toBe(MIGRATIONS.length);
+    expect(await subtasks()).toEqual([{ id: "s1" }]);
+  });
+
+  it("has the foreign keys on afterwards, also after a failure", async () => {
+    const { database } = await setup();
+    const enforced = () => database.use((db) => db.all("PRAGMA foreign_keys"));
+    expect(await enforced()).toEqual([{ foreign_keys: 1 }]);
+    await expect(
+      migrate(database, {
+        backup: async () => {},
+        migrations: [...MIGRATIONS, "NOT SQL"],
+      }),
+    ).rejects.toThrow();
+    expect(await enforced()).toEqual([{ foreign_keys: 1 }]);
+  });
+
   it("refuses a database of a newer app", async () => {
     const { database } = await setup();
     await expect(
       migrate(database, { backup: async () => {}, migrations: [] }),
     ).rejects.toThrow("newer app");
+  });
+});
+
+describe("transactions", () => {
+  // As on a full disk: SQLite has rolled back by itself
+  it("reports why it failed, not that the rollback did", async () => {
+    const connection: SqlConnection = {
+      exec: async (sql) => {
+        if (sql === "ROLLBACK") throw new Error("no transaction is active");
+      },
+      run: async () => 0,
+      all: async () => [],
+    };
+    await expect(
+      new Database(connection).transaction(async () => {
+        throw new Error("disk is full");
+      }),
+    ).rejects.toThrow("disk is full");
   });
 });
