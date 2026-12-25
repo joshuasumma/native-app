@@ -11,6 +11,7 @@ function setup(vault: Partial<Record<keyof KeyVault, unknown>>) {
   const confirm = vi.fn(async () => true);
   const picked = vi.fn(async (): Promise<string | null> => "file");
   const importInto = vi.fn(async () => {});
+  const share = vi.fn(async () => {});
   const flow = unlockFlow({
     vault: vault as unknown as KeyVault,
     openDatabase,
@@ -19,21 +20,22 @@ function setup(vault: Partial<Record<keyof KeyVault, unknown>>) {
     enter: async (database: Database) => void entered.push(database),
     pickBackup: picked,
     importInto,
+    share,
   });
   const screen = () => screens.at(-1)!;
   const tap = (label: string) =>
     screen()
       .actions!.find((action) => action.label === label)!
       .run();
-  return { flow, screen, tap, entered, confirm, picked, importInto };
+  return { flow, screen, tap, entered, confirm, picked, importInto, share };
 }
 
 const status = (value: VaultStatus) => async () => value;
 
 describe("unlockFlow", () => {
-  it("shows the recovery key until it is typed back", async () => {
+  it("lets the recovery key be kept, then asks for it without showing it", async () => {
     const database = {} as Database;
-    const { flow, screen, tap, entered } = setup({
+    const { flow, screen, tap, entered, share } = setup({
       status: status("new"),
       prepareSetup: async () => ({
         recoveryKey: "KEY",
@@ -44,11 +46,19 @@ describe("unlockFlow", () => {
     await flow.begin();
     await tap("Neu einrichten");
     expect(screen().recoveryKey).toBe("KEY");
+    expect(screen().input).toBeUndefined();
+    await tap("Schlüssel weitergeben …");
+    expect(share).toHaveBeenCalledWith("KEY");
 
+    await tap("Ich habe ihn gesichert");
+    expect(screen().recoveryKey).toBeUndefined();
     await screen().input!.submit("other");
     expect(screen().error).toBeDefined();
-    expect(screen().recoveryKey).toBe("KEY");
+    expect(screen().recoveryKey).toBeUndefined();
 
+    await tap("Schlüssel noch einmal zeigen");
+    expect(screen().recoveryKey).toBe("KEY");
+    await tap("Ich habe ihn gesichert");
     await screen().input!.submit("KEY");
     expect(entered).toEqual([database]);
   });

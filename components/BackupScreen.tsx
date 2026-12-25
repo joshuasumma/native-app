@@ -1,16 +1,23 @@
 import React, { useCallback, useEffect, useState } from "react";
-import { Alert, ScrollView, Text } from "react-native";
+import { Alert, Pressable, ScrollView, Text, View } from "react-native";
 import { SafeAreaView } from "react-native-safe-area-context";
 import { Button, styles } from "@/components/LocalGate";
-import { BackupService, BackupStatus } from "@/local/BackupService";
+import { BackupStatus } from "@/local/BackupService";
+import { GRACE_CHOICES } from "@/local/lock";
+import { Session } from "@/local/session";
 
+/** The backup and the lock: what the app decides, not the WebView */
 export function BackupScreen({
-  backup,
+  session,
+  onLock,
   onClose,
 }: {
-  backup: BackupService;
+  session: Session;
+  onLock: () => void;
   onClose: () => void;
 }) {
+  const { backup } = session;
+  const [grace, setGrace] = useState(session.lock.minutes);
   const [status, setStatus] = useState<BackupStatus>();
   const [busy, setBusy] = useState(false);
   const [message, setMessage] = useState<string>();
@@ -96,6 +103,32 @@ export function BackupScreen({
           disabled={busy}
           onPress={exportOpen}
         />
+        <Text style={styles.title}>Sperre</Text>
+        <Text style={styles.text}>
+          DAEX sperrt, wenn du die App länger als so verlässt:
+        </Text>
+        <View style={{ flexDirection: "row", gap: 8 }}>
+          {GRACE_CHOICES.map((minutes) => (
+            <Pressable
+              key={minutes}
+              accessibilityRole="radio"
+              accessibilityState={{ checked: grace === minutes }}
+              onPress={() =>
+                session.setGraceMinutes(minutes).then(() => setGrace(minutes))
+              }
+              style={[
+                styles.button,
+                { flex: 1, paddingHorizontal: 4 },
+                grace !== minutes && styles.disabled,
+              ]}
+            >
+              <Text style={styles.buttonText}>
+                {minutes === 0 ? "Sofort" : `${minutes} min`}
+              </Text>
+            </Pressable>
+          ))}
+        </View>
+        <Button label="Jetzt sperren" disabled={busy} onPress={onLock} />
         <Button label="Schließen" disabled={busy} onPress={onClose} />
       </ScrollView>
     </SafeAreaView>

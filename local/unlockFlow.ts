@@ -30,6 +30,8 @@ export interface FlowPorts {
   importInto: (database: Database, data: DaexExport) => Promise<void>;
   /** Asks before something that cannot be taken back */
   confirm: (title: string, text: string, action: string) => Promise<boolean>;
+  /** Hands text to whatever the user chooses to keep it with */
+  share: (text: string) => Promise<void>;
 }
 
 const BACKUP_ERRORS = {
@@ -145,7 +147,7 @@ export function unlockFlow(ports: FlowPorts) {
     const setup = await vault.prepareSetup();
     newKey(
       "Dein Wiederherstellungsschlüssel",
-      "Schreibe ihn auf und bewahre ihn getrennt vom Gerät auf. Ohne ihn und ohne Biometrie sind deine Aufgaben verloren. Er wird nur jetzt angezeigt.",
+      "Sichere ihn außerhalb dieses Geräts: aufschreiben, ausdrucken oder in einen Passwortmanager legen. Ohne ihn und ohne Biometrie sind deine Aufgaben verloren. Er wird nur bei der Einrichtung angezeigt.",
       setup.recoveryKey,
       (typed) => setup.confirm(typed, openDatabase),
     );
@@ -158,23 +160,47 @@ export function unlockFlow(ports: FlowPorts) {
     confirm: (
       typed: string,
     ) => Promise<{ database: Database; key: string } | null>,
-    error?: string,
   ): void {
     show({
       title,
       text,
       recoveryKey,
+      actions: [
+        {
+          label: "Schlüssel weitergeben …",
+          run: () => ports.share(recoveryKey),
+        },
+        {
+          label: "Ich habe ihn gesichert",
+          run: async () =>
+            prove(() => newKey(title, text, recoveryKey, confirm), confirm),
+        },
+      ],
+    });
+  }
+
+  /** Without the key on the screen: it has to come from where it was put */
+  function prove(
+    again: () => void,
+    confirm: Parameters<typeof newKey>[3],
+    error?: string,
+  ): void {
+    show({
+      title: "Probe",
+      text: "Hol den Wiederherstellungsschlüssel von dort, wo du ihn gesichert hast, und gib ihn ein.",
       error,
       input: {
-        label: "Zur Kontrolle eingeben",
+        label: "Wiederherstellungsschlüssel",
         submit: (typed) =>
           attempt(async () => {
             const done = await confirm(typed);
             if (done) return enter(done.database, done.key);
-            const wrong = "Das stimmt nicht überein.";
-            newKey(title, text, recoveryKey, confirm, wrong);
+            prove(again, confirm, "Das stimmt nicht überein.");
           }),
       },
+      actions: [
+        { label: "Schlüssel noch einmal zeigen", run: async () => again() },
+      ],
     });
   }
 

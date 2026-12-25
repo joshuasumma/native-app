@@ -1,10 +1,14 @@
-import React, { useEffect, useState } from "react";
+import * as ScreenCapture from "expo-screen-capture";
+import React, { useCallback, useEffect, useState } from "react";
 import {
   ActivityIndicator,
   Alert,
+  AppState,
   KeyboardAvoidingView,
+  Platform,
   Pressable,
   ScrollView,
+  Share,
   StyleSheet,
   Text,
   TextInput,
@@ -22,9 +26,17 @@ import {
 import { Screen, unlockFlow } from "@/local/unlockFlow";
 
 /**
- * The screens of the unlock flow, in front of the tasks. Kept plain; the design
- * comes with locking (step 6).
+ * The screens of the unlock flow, in front of the tasks, and the lock that
+ * brings them back.
  */
+
+/** Nothing of the app in the app switcher, on Android no screenshots either */
+function hideFromSystem() {
+  ScreenCapture.preventScreenCaptureAsync().catch(() => {});
+  if (Platform.OS === "ios") {
+    ScreenCapture.enableAppSwitcherProtectionAsync(1).catch(() => {});
+  }
+}
 
 const confirm = (title: string, text: string, action: string) =>
   new Promise<boolean>((resolve) => {
@@ -42,28 +54,53 @@ const confirm = (title: string, text: string, action: string) =>
 export function LocalGate({
   children,
 }: {
-  children: (session: Session) => React.ReactNode;
+  children: (session: Session, lock: () => void) => React.ReactNode;
 }) {
   // The number gives every screen its own, empty input
   const [shown, setShown] = useState<{ screen: Screen; number: number }>();
   const [session, setSession] = useState<Session>();
 
-  useEffect(() => {
+  // Once: everything it gets stays the same
+  const [flow] = useState(() => {
     let number = 0;
-    unlockFlow({
+    return unlockFlow({
       vault,
       openDatabase,
       confirm,
       importInto,
       pickBackup: pickTextFile,
+      share: async (message) => void (await Share.share({ message })),
       show: (screen) =>
         setShown(screen ? { screen, number: ++number } : undefined),
       enter: async (database, key) =>
         setSession(await startSession(database, key)),
-    }).begin();
-  }, []);
+    });
+  });
 
-  if (session) return <>{children(session)}</>;
+  useEffect(() => {
+    hideFromSystem();
+    flow.begin();
+  }, [flow]);
+
+  /** Takes the tasks and the WebView off the screen, then closes and asks */
+  const lock = useCallback(async () => {
+    if (!session) return;
+    setSession(undefined);
+    // Closing fails only if it is gone already; the way back stays open
+    await session.close().catch(() => {});
+    await flow.begin();
+  }, [session, flow]);
+
+  useEffect(() => {
+    if (!session) return;
+    const sub = AppState.addEventListener("change", (state) => {
+      if (state === "background") session.lock.leave();
+      if (state === "active" && session.lock.returned()) lock();
+    });
+    return () => sub.remove();
+  }, [session, lock]);
+
+  if (session) return <>{children(session, lock)}</>;
 
   if (!shown) {
     return (

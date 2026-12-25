@@ -6,10 +6,13 @@ import { Session } from "@/local/session";
 
 /** The unlocked app: the tasks, and the backup on top of them */
 export function LocalApp({
-  session: { gateway, backup },
+  session,
+  onLock,
 }: {
   session: Session;
+  onLock: () => void;
 }) {
+  const { gateway, backup } = session;
   const [backupOpen, setBackupOpen] = useState(false);
   const openBackup = useCallback(() => setBackupOpen(true), []);
 
@@ -41,7 +44,11 @@ export function LocalApp({
         animationType="slide"
         onRequestClose={() => setBackupOpen(false)}
       >
-        <BackupScreen backup={backup} onClose={() => setBackupOpen(false)} />
+        <BackupScreen
+          session={session}
+          onLock={onLock}
+          onClose={() => setBackupOpen(false)}
+        />
       </Modal>
     </>
   );

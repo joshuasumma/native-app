@@ -82,8 +82,12 @@
       ["expo-sqlite", { "useSQLCipher": true }],
       [
         "expo-secure-store",
-        { "faceIDPermission": "DÆX nutzt Face ID, um deine Aufgaben zu entsperren." }
-      ]
+        {
+          "faceIDPermission": "DÆX nutzt Face ID, um deine Aufgaben zu entsperren.",
+          "configureAndroidBackup": false
+        }
+      ],
+      "./plugins/withNoDeviceBackup"
     ],
     "experiments": {
       "typedRoutes": true,

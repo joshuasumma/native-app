@@ -1,9 +1,12 @@
 import { randomUUID } from "expo-crypto";
+import { defaultDatabaseDirectory } from "expo-sqlite";
+import { excludeFromDeviceBackup } from "@/modules/no-backup";
 import { BackupService } from "./BackupService";
 import { Database } from "./database";
 import { openEncryptedDatabase } from "./expoDatabase";
 import { deviceFolders } from "./expoFolders";
 import { deviceKeyVault } from "./expoKeys";
+import { graceMinutes, LockTimer } from "./lock";
 import { LocalGateway } from "./LocalGateway";
 import { SqliteStore } from "./SqliteStore";
 
@@ -12,8 +15,12 @@ const DATABASE = "daex.db";
 
 export const vault = deviceKeyVault(DATABASE, "DAEX entsperren");
 
-export const openDatabase = (key: string) =>
-  openEncryptedDatabase(DATABASE, key);
+export const openDatabase = async (key: string) => {
+  const database = await openEncryptedDatabase(DATABASE, key);
+  // Once the directory is there; the device's backup must not take it
+  excludeFromDeviceBackup(defaultDatabaseDirectory);
+  return database;
+};
 
 const storeFor = (database: Database) =>
   new SqliteStore(database, { workspaceId: "local" });
@@ -27,6 +34,10 @@ export const importInto = (
 export interface Session {
   gateway: LocalGateway;
   backup: BackupService;
+  lock: LockTimer;
+  setGraceMinutes: (minutes: number) => Promise<void>;
+  /** For locking: nothing reads the database afterwards */
+  close: () => Promise<void>;
 }
 
 export async function startSession(
@@ -35,11 +46,23 @@ export async function startSession(
 ): Promise<Session> {
   const store = storeFor(database);
   await store.purgeTrash();
+  const lock = new LockTimer(
+    graceMinutes(await store.getSetting("lock.graceMinutes")),
+  );
   return {
+    lock,
+    setGraceMinutes: async (minutes) => {
+      await store.setSetting("lock.graceMinutes", String(minutes));
+      lock.minutes = minutes;
+    },
+    close: () => database.close(),
     gateway: new LocalGateway({ store, newId: randomUUID }),
     backup: new BackupService({
       store,
-      folders: deviceFolders,
+      folders: {
+        ...deviceFolders,
+        pick: () => lock.hold(deviceFolders.pick),
+      },
       seal: (text) => vault.sealBackup(key, new TextEncoder().encode(text)),
     }),
   };
