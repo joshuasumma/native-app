@@ -9,14 +9,23 @@ function setup(vault: Partial<Record<keyof KeyVault, unknown>>) {
   const entered: unknown[] = [];
   const openDatabase = vi.fn(async (key: string) => ({ key }) as never);
   const confirm = vi.fn(async () => true);
+  const picked = vi.fn(async (): Promise<string | null> => "file");
+  const importInto = vi.fn(async () => {});
   const flow = unlockFlow({
     vault: vault as unknown as KeyVault,
     openDatabase,
     confirm,
     show: (screen) => screens.push(screen),
     enter: async (database: Database) => void entered.push(database),
+    pickBackup: picked,
+    importInto,
   });
-  return { flow, screen: () => screens.at(-1)!, entered, confirm };
+  const screen = () => screens.at(-1)!;
+  const tap = (label: string) =>
+    screen()
+      .actions!.find((action) => action.label === label)!
+      .run();
+  return { flow, screen, tap, entered, confirm, picked, importInto };
 }
 
 const status = (value: VaultStatus) => async () => value;
@@ -24,7 +33,7 @@ const status = (value: VaultStatus) => async () => value;
 describe("unlockFlow", () => {
   it("shows the recovery key until it is typed back", async () => {
     const database = {} as Database;
-    const { flow, screen, entered } = setup({
+    const { flow, screen, tap, entered } = setup({
       status: status("new"),
       prepareSetup: async () => ({
         recoveryKey: "KEY",
@@ -33,6 +42,7 @@ describe("unlockFlow", () => {
       }),
     });
     await flow.begin();
+    await tap("Neu einrichten");
     expect(screen().recoveryKey).toBe("KEY");
 
     await screen().input!.submit("other");
@@ -73,19 +83,83 @@ describe("unlockFlow", () => {
 
   it("starts over only after asking", async () => {
     const startOver = vi.fn(async () => {});
-    const { flow, screen, confirm } = setup({
+    const { flow, screen, tap, confirm } = setup({
       status: status("database-missing"),
       startOver,
       prepareSetup: async () => ({ recoveryKey: "NEW" }),
     });
     await flow.begin();
     confirm.mockResolvedValueOnce(false);
-    await screen().actions![0].run();
+    await tap("Neu anfangen");
     expect(startOver).not.toHaveBeenCalled();
 
-    await screen().actions![0].run();
+    await tap("Neu anfangen");
     expect(startOver).toHaveBeenCalled();
     expect(screen().recoveryKey).toBe("NEW");
+  });
+
+  const EXPORT = JSON.stringify({
+    format: "daex-export",
+    version: 1,
+    exportedAt: "2026-12-25T10:00:00.000Z",
+    tasks: [],
+    changes: [],
+    settings: {},
+  });
+  const backupVault = (current: () => VaultStatus) => ({
+    status: async () => current(),
+    openBackup: async (typed: string) =>
+      typed === "good"
+        ? {
+            data: new TextEncoder().encode(EXPORT),
+            secret: new Uint8Array(),
+          }
+        : { data: null, reason: "wrong" },
+    restore: async (
+      _: Uint8Array,
+      create: (key: string) => Promise<never>,
+    ) => ({
+      key: "new",
+      database: await create("new"),
+    }),
+  });
+
+  it("restores a backup after its key, into a new database", async () => {
+    const { flow, screen, tap, entered, picked, importInto, confirm } = setup(
+      backupVault(() => "new"),
+    );
+    await flow.begin();
+    picked.mockResolvedValueOnce(null);
+    await tap("Sicherung einspielen");
+    expect(screen().title).toContain("Willkommen");
+
+    await tap("Sicherung einspielen");
+    await screen().input!.submit("bad");
+    expect(screen().error).toContain("gehört nicht");
+    await screen().input!.submit("good");
+    expect(importInto).toHaveBeenCalledWith({ key: "new" }, JSON.parse(EXPORT));
+    expect(entered).toEqual([{ key: "new" }]);
+    // Nothing was there to replace
+    expect(confirm).not.toHaveBeenCalled();
+  });
+
+  it("asks before a backup replaces what is on the device", async () => {
+    let current: VaultStatus = "database-missing";
+    const startOver = vi.fn(async () => void (current = "new"));
+    const { flow, screen, tap, entered, confirm } = setup({
+      ...backupVault(() => current),
+      startOver,
+    });
+    await flow.begin();
+    await tap("Sicherung einspielen");
+    confirm.mockResolvedValueOnce(false);
+    await screen().input!.submit("good");
+    expect(startOver).not.toHaveBeenCalled();
+
+    await tap("Sicherung einspielen");
+    await screen().input!.submit("good");
+    expect(startOver).toHaveBeenCalled();
+    expect(entered).toEqual([{ key: "new" }]);
   });
 
   it("ends every failure on a screen with a way on", async () => {

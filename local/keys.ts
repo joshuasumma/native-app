@@ -76,6 +76,20 @@ interface VaultRecord {
 }
 
 const KEY_BYTES = 32;
+const BACKUP_FORMAT = "daex-backup";
+const BACKUP_VERSION = 1;
+
+/**
+ * A backup carries the database key sealed with the recovery key, as the record
+ * does, and the data encrypted with a key derived from the database key. So it
+ * can be written without the recovery key, and opened with nothing else.
+ */
+export type OpenedBackup =
+  | { data: Uint8Array; secret: Uint8Array }
+  | {
+      data: null;
+      reason: "not-a-backup" | "newer" | "typo" | "wrong" | "damaged";
+    };
 
 const toHex = (bytes: Uint8Array) =>
   Array.from(bytes, (byte) => byte.toString(16).padStart(2, "0")).join("");
@@ -141,26 +155,103 @@ export class KeyVault {
           if (!(await matches(typed))) return null;
           await this.demand("new");
 
-          const bytes = await this.ports.random(KEY_BYTES);
-          const key = toHex(bytes);
-          const record = await this.sealRecord(secret, bytes);
-          // One of an earlier installation would hold another key
-          await this.ports.biometrics.remove().catch(() => {});
-          await this.write({ ...record, ready: false });
-          // From a setup that stopped here
-          if (await this.ports.database.exists()) {
-            await this.ports.database.setAside();
-          }
-          const database = await createDatabase(key);
-          try {
-            await this.write({ ...record, ready: true });
-          } catch (error) {
-            await database.close().catch(() => {});
-            throw error;
-          }
-          return { key, database, biometrics: await this.remember(key) };
+          return this.create(secret, createDatabase);
         }),
     };
+  }
+
+  /** `data` as a backup file of the database this key opens */
+  async sealBackup(key: string, data: Uint8Array): Promise<string> {
+    const record = parseRecord(await this.ports.record.read());
+    // Otherwise the recovery key would not open what is written now
+    if (
+      !record ||
+      record.keyCheck !== (await this.check("key", fromHex(key)))
+    ) {
+      throw new Error("The stored key does not belong to this database");
+    }
+    const { sealed, keyCheck, secretCheck } = record;
+    return JSON.stringify({
+      format: BACKUP_FORMAT,
+      version: BACKUP_VERSION,
+      sealed,
+      keyCheck,
+      secretCheck,
+      data: await this.ports.seal(await this.backupKey(fromHex(key)), data),
+    });
+  }
+
+  async openBackup(typed: string, text: string): Promise<OpenedBackup> {
+    let file;
+    try {
+      file = JSON.parse(text);
+    } catch {
+      return { data: null, reason: "not-a-backup" };
+    }
+    if (file?.format !== BACKUP_FORMAT) {
+      return { data: null, reason: "not-a-backup" };
+    }
+    if (file.version > BACKUP_VERSION) return { data: null, reason: "newer" };
+    const fields = [file.sealed, file.keyCheck, file.secretCheck, file.data];
+    if (!fields.every((value) => typeof value === "string")) {
+      return { data: null, reason: "damaged" };
+    }
+    const secret = await parseRecoveryKey(typed, this.ports.sha256);
+    if (!secret) return { data: null, reason: "typo" };
+    if (file.secretCheck !== (await this.check("secret", secret))) {
+      return { data: null, reason: "wrong" };
+    }
+    try {
+      const key = await this.ports.unseal(
+        await this.wrapKey(secret),
+        file.sealed,
+      );
+      const data = await this.ports.unseal(
+        await this.backupKey(key),
+        file.data,
+      );
+      return { data, secret };
+    } catch {
+      return { data: null, reason: "damaged" };
+    }
+  }
+
+  /**
+   * A new database that keeps the recovery key of a backup, so there is none to
+   * write down. `createDatabase` fills it, and has to close it if that fails.
+   */
+  restore<T extends Closable>(
+    secret: Uint8Array,
+    createDatabase: (key: string) => Promise<T>,
+  ): Promise<{ key: string; database: T; biometrics: boolean }> {
+    return this.oneAtATime(async () => {
+      await this.demand("new");
+      return this.create(secret, createDatabase);
+    });
+  }
+
+  private async create<T extends Closable>(
+    secret: Uint8Array,
+    createDatabase: (key: string) => Promise<T>,
+  ) {
+    const bytes = await this.ports.random(KEY_BYTES);
+    const key = toHex(bytes);
+    const record = await this.sealRecord(secret, bytes);
+    // One of an earlier installation would hold another key
+    await this.ports.biometrics.remove().catch(() => {});
+    await this.write({ ...record, ready: false });
+    // From a setup that stopped here
+    if (await this.ports.database.exists()) {
+      await this.ports.database.setAside();
+    }
+    const database = await createDatabase(key);
+    try {
+      await this.write({ ...record, ready: true });
+    } catch (error) {
+      await database.close().catch(() => {});
+      throw error;
+    }
+    return { key, database, biometrics: await this.remember(key) };
   }
 
   /**
@@ -301,6 +392,10 @@ export class KeyVault {
   /** The recovery secret is random, so no slow key derivation is needed */
   private wrapKey(secret: Uint8Array) {
     return this.hash("database-key", secret);
+  }
+
+  private backupKey(key: Uint8Array) {
+    return this.hash("backup-key", key);
   }
 
   private async check(of: "key" | "secret", data: Uint8Array) {

@@ -32,7 +32,13 @@ const openAfterAsking = (url: string) => {
   ]);
 };
 
-export function DaexWebView({ gateway }: { gateway: LocalGateway }) {
+export function DaexWebView({
+  gateway,
+  onOpenBackup,
+}: {
+  gateway: LocalGateway;
+  onOpenBackup: () => void;
+}) {
   const webViewRef = useRef<WebView>(null);
   const [html, setHtml] = useState<string | null>(null);
   const [canGoBack, setCanGoBack] = useState(false);
@@ -84,6 +90,8 @@ export function DaexWebView({ gateway }: { gateway: LocalGateway }) {
     } catch {
       return;
     }
+    // Only shows the screen; what happens there, the user taps
+    if (message?.type === "OPEN_BACKUP") return onOpenBackup();
     if (message?.type !== "LOCAL_REQUEST") return;
     if (typeof message.requestId !== "string") return;
     // Never fails, and checks event and payload itself

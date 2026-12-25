@@ -264,6 +264,65 @@ describe("KeyVault", () => {
     expect(state.aside).toEqual([database, record]);
   });
 
+  it("writes a backup that only its recovery key opens", async () => {
+    const { vault, key, recoveryKey } = await setUp();
+    const data = new TextEncoder().encode("Aufgaben");
+    const file = await vault.sealBackup(key, data);
+    expect(file).not.toContain(Buffer.from(data).toString("hex"));
+
+    // Another device: nothing but the file and the key
+    const other = device();
+    const opened = await other.vault.openBackup(recoveryKey, file);
+    expect(opened.data && Buffer.from(opened.data).toString()).toBe("Aufgaben");
+
+    const foreign = await (await other.vault.prepareSetup()).recoveryKey;
+    const reason = async (typed: string, text: string) => {
+      const result = await other.vault.openBackup(typed, text);
+      return result.data === null && result.reason;
+    };
+    expect(await reason(foreign, file)).toBe("wrong");
+    expect(await reason("ABCD", file)).toBe("typo");
+    expect(await reason(recoveryKey, "PK")).toBe("not-a-backup");
+    expect(await reason(recoveryKey, "{}")).toBe("not-a-backup");
+    const changed = (patch: object) =>
+      JSON.stringify({ ...JSON.parse(file), ...patch });
+    expect(await reason(recoveryKey, changed({ version: 2 }))).toBe("newer");
+    const { data: sealed } = JSON.parse(file);
+    const flipped = sealed.slice(0, -1) + (sealed.endsWith("0") ? "1" : "0");
+    expect(await reason(recoveryKey, changed({ data: flipped }))).toBe(
+      "damaged",
+    );
+  });
+
+  it("restores with the recovery key of the backup, under a new key", async () => {
+    const first = await setUp();
+    const file = await first.vault.sealBackup(first.key, new Uint8Array([1]));
+    const second = device();
+    const opened = await second.vault.openBackup(first.recoveryKey, file);
+    if (opened.data === null) throw new Error(opened.reason);
+
+    await expect(
+      second.vault.restore(opened.secret, async () => {
+        throw new Error("The import failed");
+      }),
+    ).rejects.toThrow("import");
+    expect(await second.vault.status()).toBe("new");
+
+    const { key } = await second.vault.restore(opened.secret, second.create);
+    expect(key).not.toBe(first.key);
+    expect(await second.vault.status()).toBe("locked");
+    expect(
+      await second.vault.unlockWithRecoveryKey(first.recoveryKey),
+    ).toMatchObject({ key });
+  });
+
+  it("does not write a backup under a key that is not the database's", async () => {
+    const { vault } = await setUp();
+    await expect(
+      vault.sealBackup("0".repeat(64), new Uint8Array()),
+    ).rejects.toThrow("does not belong");
+  });
+
   it("does not take a damaged record for a new device", async () => {
     const { state, vault } = await setUp();
     state.record = "{";

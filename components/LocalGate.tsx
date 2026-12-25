@@ -11,8 +11,14 @@ import {
   View,
 } from "react-native";
 import { SafeAreaView } from "react-native-safe-area-context";
-import { LocalGateway } from "@/local/LocalGateway";
-import { openDatabase, startSession, vault } from "@/local/session";
+import { pickTextFile } from "@/local/expoFolders";
+import {
+  importInto,
+  openDatabase,
+  Session,
+  startSession,
+  vault,
+} from "@/local/session";
 import { Screen, unlockFlow } from "@/local/unlockFlow";
 
 /**
@@ -36,11 +42,11 @@ const confirm = (title: string, text: string, action: string) =>
 export function LocalGate({
   children,
 }: {
-  children: (gateway: LocalGateway) => React.ReactNode;
+  children: (session: Session) => React.ReactNode;
 }) {
   // The number gives every screen its own, empty input
   const [shown, setShown] = useState<{ screen: Screen; number: number }>();
-  const [gateway, setGateway] = useState<LocalGateway>();
+  const [session, setSession] = useState<Session>();
 
   useEffect(() => {
     let number = 0;
@@ -48,13 +54,16 @@ export function LocalGate({
       vault,
       openDatabase,
       confirm,
+      importInto,
+      pickBackup: pickTextFile,
       show: (screen) =>
         setShown(screen ? { screen, number: ++number } : undefined),
-      enter: async (database) => setGateway(await startSession(database)),
+      enter: async (database, key) =>
+        setSession(await startSession(database, key)),
     }).begin();
   }, []);
 
-  if (gateway) return <>{children(gateway)}</>;
+  if (session) return <>{children(session)}</>;
 
   if (!shown) {
     return (
@@ -113,7 +122,7 @@ function ScreenView({ screen }: { screen: Screen }) {
   );
 }
 
-function Button({
+export function Button({
   label,
   onPress,
   disabled,
@@ -134,7 +143,7 @@ function Button({
   );
 }
 
-const styles = StyleSheet.create({
+export const styles = StyleSheet.create({
   page: { flex: 1, backgroundColor: "#151718" },
   fill: { flex: 1 },
   center: { alignItems: "center", justifyContent: "center" },

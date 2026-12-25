@@ -1,9 +1,7 @@
 import React from "react";
-import { DaexWebView } from "@/components/DaexWebView";
+import { LocalApp } from "@/components/LocalApp";
 import { LocalGate } from "@/components/LocalGate";
 
 export default function Index() {
-  return (
-    <LocalGate>{(gateway) => <DaexWebView gateway={gateway} />}</LocalGate>
-  );
+  return <LocalGate>{(session) => <LocalApp session={session} />}</LocalGate>;
 }

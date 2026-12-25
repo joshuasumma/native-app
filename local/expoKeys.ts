@@ -15,6 +15,15 @@ import { KeyVault } from "./keys";
 
 const ENTRY = "daex.databaseKey";
 
+/** A backup is megabytes of hex: no array of matches in between */
+const fromHex = (hex: string) => {
+  const bytes = new Uint8Array(hex.length / 2);
+  for (let i = 0; i < bytes.length; i++) {
+    bytes[i] = parseInt(hex.substring(i * 2, i * 2 + 2), 16);
+  }
+  return bytes;
+};
+
 /** The key management of one workspace on this device */
 export function deviceKeyVault(
   databaseName: string,
@@ -48,11 +57,7 @@ export function deviceKeyVault(
     },
     unseal: async (key, sealed) =>
       aesDecryptAsync(
-        AESSealedData.fromCombined(
-          new Uint8Array(
-            sealed.match(/../g)!.map((byte) => parseInt(byte, 16)),
-          ),
-        ),
+        AESSealedData.fromCombined(fromHex(sealed)),
         await AESEncryptionKey.import(key),
       ),
     record: {

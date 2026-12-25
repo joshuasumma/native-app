@@ -3,6 +3,7 @@ import {
   Change,
   changedMeanwhile,
   ChangeResult,
+  DaexExport,
   DaexStore,
   LoadedArchivedTask,
   LoadedTask,
@@ -35,6 +36,18 @@ type TaskRow = Omit<TaskFields, "dueDate"> & {
   archivedAt: string | null;
 };
 
+interface LogRow {
+  seq: number;
+  userId: string;
+  source: string;
+  client: string | null;
+  action: string;
+  taskId: string;
+  before: string | null;
+  after: string | null;
+  createdAt: string;
+}
+
 interface SubtaskRow {
   id: string;
   text: string;
@@ -60,6 +73,9 @@ const columnsOf = (fields: Partial<TaskFields>) => {
   const names = FIELDS.filter((name) => fields[name] !== undefined);
   return { names, values: names.map((name) => toSql(fields[name]!)) };
 };
+
+/** Settings of this device only, e.g. where it saves its backups */
+const DEVICE_SETTINGS = "backup.";
 
 export type ArchiveType = "COMPLETED" | "DELETED";
 
@@ -313,6 +329,164 @@ export class SqliteStore implements DaexStore {
         params,
       );
       await db.run(`DELETE FROM tasks WHERE id IN (${expired})`, params);
+    });
+  }
+
+  getSetting(key: string): Promise<string | null> {
+    return this.database.use(async (db) => {
+      const [row] = await db.all<{ value: string }>(
+        "SELECT value FROM settings WHERE workspaceId = ? AND key = ?",
+        [this.workspaceId, key],
+      );
+      return row?.value ?? null;
+    });
+  }
+
+  /** Null removes it */
+  setSetting(key: string, value: string | null): Promise<void> {
+    return this.database.use(async (db) => {
+      await (value === null
+        ? db.run("DELETE FROM settings WHERE workspaceId = ? AND key = ?", [
+            this.workspaceId,
+            key,
+          ])
+        : db.run(
+            `INSERT INTO settings (workspaceId, key, value) VALUES (?, ?, ?)
+             ON CONFLICT (workspaceId, key) DO UPDATE SET value = excluded.value`,
+            [this.workspaceId, key, value],
+          ));
+    });
+  }
+
+  /** When the first change after `seq` was made; null if there is none */
+  firstChangeAfter(seq: number): Promise<Date | null> {
+    return this.database.use(async (db) => {
+      const [row] = await db.all<{ createdAt: string }>(
+        `SELECT createdAt FROM changes
+         WHERE workspaceId = ? AND seq > ? ORDER BY seq LIMIT 1`,
+        [this.workspaceId, seq],
+      );
+      return row ? new Date(row.createdAt) : null;
+    });
+  }
+
+  /** Everything, and the last change it contains, read in one go */
+  exportData(): Promise<{ data: DaexExport; lastSeq: number }> {
+    return this.database.transaction(async (db) => {
+      const where = [this.workspaceId];
+      const tasks = await db.all<TaskRow>(
+        "SELECT * FROM tasks WHERE workspaceId = ? ORDER BY createdAt, rowid",
+        where,
+      );
+      const subtasks = await db.all<
+        SubtaskRow & { taskId: string; createdAt: string }
+      >(
+        "SELECT * FROM subtasks WHERE workspaceId = ? ORDER BY createdAt, rowid",
+        where,
+      );
+      const changes = await db.all<LogRow>(
+        "SELECT * FROM changes WHERE workspaceId = ? ORDER BY seq",
+        where,
+      );
+      const settings = await db.all<{ key: string; value: string }>(
+        "SELECT key, value FROM settings WHERE workspaceId = ? ORDER BY key",
+        where,
+      );
+      const json = (value: string | null) =>
+        value === null ? null : JSON.parse(value);
+
+      const data: DaexExport = {
+        format: "daex-export",
+        version: 1,
+        exportedAt: this.now().toISOString(),
+        tasks: tasks.map((row) => ({
+          ...toFields(row),
+          dueDate: row.dueDate,
+          id: row.id,
+          ownerId: row.ownerId,
+          createdAt: row.createdAt,
+          updatedAt: row.updatedAt,
+          archive: row.archiveType
+            ? { type: row.archiveType, at: row.archivedAt! }
+            : null,
+          subtasks: subtasks
+            .filter((s) => s.taskId === row.id)
+            .map(({ id, text, isFinished, createdAt }) => ({
+              id,
+              text,
+              isFinished: isFinished === 1,
+              createdAt,
+            })),
+        })),
+        changes: changes.map((row) => ({
+          userId: row.userId,
+          source: row.source,
+          client: row.client,
+          action: row.action,
+          taskId: row.taskId,
+          before: json(row.before),
+          after: json(row.after),
+          createdAt: row.createdAt,
+        })),
+        settings: Object.fromEntries(
+          settings
+            .filter(({ key }) => !key.startsWith(DEVICE_SETTINGS))
+            .map(({ key, value }) => [key, value]),
+        ),
+      };
+      return { data, lastSeq: changes.at(-1)?.seq ?? 0 };
+    });
+  }
+
+  /** Into an empty workspace, all or nothing */
+  importData(data: DaexExport): Promise<void> {
+    return this.database.transaction(async (db) => {
+      const [{ count }] = await db.all<{ count: number }>(
+        `SELECT (SELECT count(*) FROM tasks) +
+                (SELECT count(*) FROM changes) AS count`,
+      );
+      if (count) throw new Error("Only an empty database can be filled");
+      const insert = (table: string, row: Record<string, SqlValue>) => {
+        const names = Object.keys(row);
+        return db.run(
+          `INSERT INTO ${table} (${names.join(", ")})
+           VALUES (${names.map(() => "?").join(", ")})`,
+          Object.values(row),
+        );
+      };
+      const workspaceId = this.workspaceId;
+
+      for (const task of data.tasks) {
+        const { subtasks, archive, ...columns } = task;
+        await insert("tasks", {
+          ...columns,
+          workspaceId,
+          archiveType: archive?.type ?? null,
+          archivedAt: archive?.at ?? null,
+        });
+        for (const subtask of subtasks) {
+          await insert("subtasks", {
+            ...subtask,
+            isFinished: subtask.isFinished ? 1 : 0,
+            taskId: task.id,
+            workspaceId,
+          });
+        }
+      }
+      const text = (value: unknown) =>
+        value === null ? null : JSON.stringify(value);
+      for (const change of data.changes) {
+        await insert("changes", {
+          ...change,
+          before: text(change.before),
+          after: text(change.after),
+          workspaceId,
+        });
+      }
+      for (const [key, value] of Object.entries(data.settings)) {
+        if (key.startsWith(DEVICE_SETTINGS)) continue;
+        await insert("settings", { workspaceId, key, value });
+      }
     });
   }
 
