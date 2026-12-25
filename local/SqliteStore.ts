@@ -1,0 +1,411 @@
+import {
+  Actor,
+  Change,
+  changedMeanwhile,
+  ChangeResult,
+  DaexStore,
+  LoadedArchivedTask,
+  LoadedTask,
+  NEW_TASK,
+  notFound,
+  ObjectiveSummary,
+  ScheduleSeries,
+  TaskDetails,
+  TaskFields,
+  TaskSummary,
+} from "daex-core";
+import { Database, SqlConnection, SqlValue } from "./database";
+
+/** How long deleted tasks stay (decision 0006); finished ones stay for good */
+export const TRASH_DAYS = 30;
+
+/** Exactly these become columns; nothing else gets into the SQL */
+const FIELDS = [
+  "title",
+  ...(Object.keys(NEW_TASK) as (keyof typeof NEW_TASK)[]),
+] as const;
+
+type TaskRow = Omit<TaskFields, "dueDate"> & {
+  id: string;
+  dueDate: string | null;
+  createdAt: string;
+  updatedAt: string;
+};
+
+interface SubtaskRow {
+  id: string;
+  text: string;
+  isFinished: number;
+}
+
+const toSql = (value: string | number | Date | null): SqlValue =>
+  value instanceof Date ? value.toISOString() : value;
+
+const toDate = (value: string | null) =>
+  value === null ? null : new Date(value);
+
+const toFields = (row: TaskRow) =>
+  Object.fromEntries(
+    FIELDS.map((name) => [
+      name,
+      name === "dueDate" ? toDate(row.dueDate) : row[name],
+    ]),
+  ) as unknown as TaskFields;
+
+/** The given fields as column names and values */
+const columnsOf = (fields: Partial<TaskFields>) => {
+  const names = FIELDS.filter((name) => fields[name] !== undefined);
+  return { names, values: names.map((name) => toSql(fields[name]!)) };
+};
+
+export interface SqliteStoreOptions {
+  workspaceId: string;
+  now?: () => Date;
+  // Unless the settings say otherwise
+  timeZone?: string;
+}
+
+/**
+ * DaexStore on the device. A finished or deleted task stays where it is, marked,
+ * and keeps its id: its id in the archive is the task id.
+ */
+export class SqliteStore implements DaexStore {
+  private readonly workspaceId: string;
+  private readonly now: () => Date;
+  private readonly timeZone: string;
+
+  constructor(
+    private readonly database: Database,
+    options: SqliteStoreOptions,
+  ) {
+    this.workspaceId = options.workspaceId;
+    this.now = options.now ?? (() => new Date());
+    this.timeZone =
+      options.timeZone ?? Intl.DateTimeFormat().resolvedOptions().timeZone;
+  }
+
+  getTask(userId: string, taskId: string): Promise<TaskDetails | null> {
+    return this.database.use(async (db) => {
+      const task = await this.openTask(db, userId, taskId);
+      if (!task) return null;
+      const subtasks = await this.subtasksOf(db, taskId);
+      return {
+        id: task.id,
+        title: task.title,
+        description: task.description,
+        urgency: task.urgency,
+        importance: task.importance,
+        dueDate: toDate(task.dueDate),
+        timeEffortMinutes: task.timeEffortMinutes,
+        kanbanStatus: task.kanbanStatus,
+        createdAt: new Date(task.createdAt),
+        updatedAt: new Date(task.updatedAt),
+        isOwner: true,
+        canWrite: true,
+        subtasks: subtasks.map((s) => ({
+          text: s.text,
+          done: s.isFinished === 1,
+        })),
+        // Not on the device yet
+        projects: [],
+        collections: [],
+        areas: [],
+        objective: null,
+        keyResult: null,
+        schedule: [],
+      };
+    });
+  }
+
+  loadTask(userId: string, taskId: string): Promise<LoadedTask | null> {
+    return this.database.use(async (db) => {
+      const task = await this.openTask(db, userId, taskId);
+      if (!task) return null;
+      const subtasks = await this.subtasksOf(db, taskId);
+      return {
+        id: taskId,
+        role: "OWNER",
+        fields: toFields(task),
+        subtasks: subtasks.map(({ id, text, isFinished }) => ({
+          id,
+          text,
+          isFinished: isFinished === 1,
+        })),
+      };
+    });
+  }
+
+  loadArchivedTask(
+    userId: string,
+    archivedTaskId: string,
+  ): Promise<LoadedArchivedTask | null> {
+    return this.database.use(async (db) => {
+      const found = await db.all(
+        `SELECT id FROM tasks
+         WHERE id = ? AND workspaceId = ? AND ownerId = ?
+           AND archiveType IS NOT NULL`,
+        [archivedTaskId, this.workspaceId, userId],
+      );
+      return found.length ? { id: archivedTaskId, role: "OWNER" } : null;
+    });
+  }
+
+  commit(actor: Actor, changes: Change[]): Promise<ChangeResult[]> {
+    return this.database.transaction(async (db) => {
+      const results: ChangeResult[] = [];
+      for (const change of changes) {
+        const result = await this.apply(db, actor, change);
+        await this.log(db, actor, change, result);
+        results.push(result);
+      }
+      return results;
+    });
+  }
+
+  listOpenTasks(userId: string): Promise<TaskSummary[]> {
+    return this.database.use(async (db) => {
+      const rows = await db.all<TaskRow>(
+        `SELECT * FROM tasks
+         WHERE workspaceId = ? AND ownerId = ? AND archiveType IS NULL
+           AND activeStatus <> 'TRASH' AND storeStatus <> 'DELETED'
+           AND title <> ''
+         ORDER BY createdAt, rowid`,
+        [this.workspaceId, userId],
+      );
+      return rows.map((row) => ({
+        id: row.id,
+        title: row.title,
+        urgency: row.urgency,
+        importance: row.importance,
+        dueDate: toDate(row.dueDate),
+        timeEffortMinutes: row.timeEffortMinutes,
+        projectNames: [],
+      }));
+    });
+  }
+
+  // Calendar and goals are not on the device yet
+  async listSchedule(): Promise<ScheduleSeries[]> {
+    return [];
+  }
+
+  async listCurrentObjectives(): Promise<ObjectiveSummary[]> {
+    return [];
+  }
+
+  getTimeZone(): Promise<string> {
+    return this.database.use(async (db) => {
+      const [setting] = await db.all<{ value: string }>(
+        `SELECT value FROM settings
+         WHERE workspaceId = ? AND key = 'timeZone'`,
+        [this.workspaceId],
+      );
+      return setting?.value ?? this.timeZone;
+    });
+  }
+
+  /**
+   * Removes what has been in the trash for longer than TRASH_DAYS, its content
+   * in the log included. The log keeps that there was a change, for the sync.
+   */
+  purgeTrash(): Promise<void> {
+    const before = new Date(this.now().getTime() - TRASH_DAYS * 86_400_000);
+    const expired = `SELECT id FROM tasks
+      WHERE workspaceId = ? AND archiveType = 'DELETED' AND archivedAt < ?`;
+    const params = [this.workspaceId, before.toISOString()];
+    return this.database.transaction(async (db) => {
+      await db.run(
+        `UPDATE changes SET before = NULL, after = NULL
+         WHERE taskId IN (${expired})`,
+        params,
+      );
+      await db.run(`DELETE FROM tasks WHERE id IN (${expired})`, params);
+    });
+  }
+
+  /** A task that is neither finished nor deleted */
+  private async openTask(db: SqlConnection, userId: string, taskId: string) {
+    const [task] = await db.all<TaskRow>(
+      `SELECT * FROM tasks
+       WHERE id = ? AND workspaceId = ? AND ownerId = ?
+         AND archiveType IS NULL`,
+      [taskId, this.workspaceId, userId],
+    );
+    return task;
+  }
+
+  private subtasksOf(db: SqlConnection, taskId: string) {
+    return db.all<SubtaskRow>(
+      `SELECT id, text, isFinished FROM subtasks
+       WHERE taskId = ? ORDER BY createdAt, rowid`,
+      [taskId],
+    );
+  }
+
+  private async demandOpen(db: SqlConnection, actor: Actor, taskId: string) {
+    if (!(await this.openTask(db, actor.userId, taskId))) {
+      throw notFound("Task");
+    }
+  }
+
+  private async apply(
+    db: SqlConnection,
+    actor: Actor,
+    change: Change,
+  ): Promise<ChangeResult> {
+    const now = this.now().toISOString();
+    switch (change.action) {
+      case "task.create": {
+        const { names, values } = columnsOf({ ...NEW_TASK, ...change.after });
+        await db.run(
+          `INSERT INTO tasks
+             (id, workspaceId, ownerId, createdAt, updatedAt, ${names.join()})
+           VALUES (?, ?, ?, ?, ?, ${names.map(() => "?").join()})`,
+          [change.taskId, this.workspaceId, actor.userId, now, now, ...values],
+        );
+        return { taskId: change.taskId };
+      }
+
+      case "task.update": {
+        const { taskId } = change;
+        await this.demandOpen(db, actor, taskId);
+        const { names, values } = columnsOf(change.after);
+        const set = [...names, "updatedAt"].map((name) => `${name} = ?`);
+        await db.run(`UPDATE tasks SET ${set.join()} WHERE id = ?`, [
+          ...values,
+          now,
+          taskId,
+        ]);
+        return { taskId };
+      }
+
+      case "task.note": {
+        const { taskId, before, after } = change;
+        await this.demandOpen(db, actor, taskId);
+        // A text typed since loading must not be overwritten
+        const count = await db.run(
+          `UPDATE tasks SET description = ?, updatedAt = ?
+           WHERE id = ? AND description IS ?`,
+          [after.description, now, taskId, before.description],
+        );
+        if (!count) throw changedMeanwhile();
+        return { taskId };
+      }
+
+      case "task.finish":
+      case "task.delete": {
+        const { taskId } = change;
+        await this.demandOpen(db, actor, taskId);
+        await db.run(
+          "UPDATE tasks SET archiveType = ?, archivedAt = ? WHERE id = ?",
+          [
+            change.action === "task.finish" ? "COMPLETED" : "DELETED",
+            now,
+            taskId,
+          ],
+        );
+        return { taskId, archivedTaskId: taskId };
+      }
+
+      case "task.restore": {
+        const taskId = change.archivedTaskId;
+        const count = await db.run(
+          `UPDATE tasks SET archiveType = NULL, archivedAt = NULL
+           WHERE id = ? AND workspaceId = ? AND ownerId = ?
+             AND archiveType IS NOT NULL`,
+          [taskId, this.workspaceId, actor.userId],
+        );
+        if (!count) throw notFound("Task");
+        return { taskId };
+      }
+
+      case "subtask.create": {
+        const { taskId, subtaskId, after } = change;
+        await this.demandOpen(db, actor, taskId);
+        await db.run(
+          `INSERT INTO subtasks
+             (id, workspaceId, taskId, text, isFinished, createdAt)
+           VALUES (?, ?, ?, ?, ?, ?)`,
+          [
+            subtaskId,
+            this.workspaceId,
+            taskId,
+            after.text,
+            Number(after.isFinished),
+            after.createdAt.toISOString(),
+          ],
+        );
+        return { taskId };
+      }
+
+      case "subtask.update": {
+        const { taskId, subtaskId, after } = change;
+        await this.demandOpen(db, actor, taskId);
+        const count = await db.run(
+          `UPDATE subtasks SET
+             text = COALESCE(?, text), isFinished = COALESCE(?, isFinished)
+           WHERE id = ? AND taskId = ?`,
+          [
+            after.text ?? null,
+            after.isFinished === undefined ? null : Number(after.isFinished),
+            subtaskId,
+            taskId,
+          ],
+        );
+        if (!count) throw notFound("Subtask");
+        return { taskId };
+      }
+
+      case "subtask.delete": {
+        const { taskId, subtaskId } = change;
+        await this.demandOpen(db, actor, taskId);
+        await db.run("DELETE FROM subtasks WHERE id = ? AND taskId = ?", [
+          subtaskId,
+          taskId,
+        ]);
+        return { taskId };
+      }
+    }
+  }
+
+  /** The same entries the server writes to its activity log */
+  private async log(
+    db: SqlConnection,
+    actor: Actor,
+    change: Change,
+    { taskId, archivedTaskId }: ChangeResult,
+  ): Promise<void> {
+    const before =
+      change.action === "task.restore"
+        ? { archivedTaskId: change.archivedTaskId }
+        : "before" in change
+          ? change.before
+          : null;
+    const after =
+      "after" in change
+        ? change.after
+        : archivedTaskId
+          ? { archivedTaskId }
+          : null;
+    const part = "subtaskId" in change && { subtaskId: change.subtaskId };
+    const json = (value: object | null) =>
+      value && JSON.stringify({ ...part, ...value });
+    await db.run(
+      `INSERT INTO changes
+         (workspaceId, userId, source, client, action, taskId,
+          before, after, createdAt)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      [
+        this.workspaceId,
+        actor.userId,
+        actor.source,
+        actor.client,
+        change.action,
+        taskId,
+        json(before),
+        json(after),
+        this.now().toISOString(),
+      ],
+    );
+  }
+}

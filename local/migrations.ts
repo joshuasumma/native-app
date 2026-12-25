@@ -1,0 +1,99 @@
+import { Database, inTransaction } from "./database";
+
+/**
+ * Entry n brings the database from version n to n + 1 (PRAGMA user_version).
+ * Released entries are never changed, only followed by new ones, and each old
+ * version gets a test with data in it.
+ */
+export const MIGRATIONS: readonly string[] = [
+  `
+  CREATE TABLE tasks (
+    id TEXT PRIMARY KEY,
+    workspaceId TEXT NOT NULL,
+    ownerId TEXT NOT NULL,
+    title TEXT NOT NULL,
+    description TEXT,
+    urgency INTEGER NOT NULL,
+    importance INTEGER NOT NULL,
+    dueDate TEXT,
+    timeEffortMinutes INTEGER,
+    kanbanStatus TEXT NOT NULL,
+    scheduledStatus TEXT NOT NULL,
+    activeStatus TEXT NOT NULL,
+    storeStatus TEXT NOT NULL,
+    color TEXT,
+    createdAt TEXT NOT NULL,
+    updatedAt TEXT NOT NULL,
+    -- Both set while the task is finished or in the trash
+    archiveType TEXT CHECK (archiveType IN ('COMPLETED', 'DELETED')),
+    archivedAt TEXT
+  );
+  CREATE INDEX tasks_owner ON tasks (workspaceId, ownerId, archiveType);
+
+  CREATE TABLE subtasks (
+    id TEXT PRIMARY KEY,
+    workspaceId TEXT NOT NULL,
+    taskId TEXT NOT NULL REFERENCES tasks (id) ON DELETE CASCADE,
+    text TEXT NOT NULL,
+    isFinished INTEGER NOT NULL,
+    createdAt TEXT NOT NULL
+  );
+  CREATE INDEX subtasks_task ON subtasks (taskId);
+
+  -- Activity log today, the queue for the sync later
+  CREATE TABLE changes (
+    seq INTEGER PRIMARY KEY AUTOINCREMENT,
+    workspaceId TEXT NOT NULL,
+    userId TEXT NOT NULL,
+    source TEXT NOT NULL,
+    client TEXT,
+    action TEXT NOT NULL,
+    taskId TEXT NOT NULL,
+    before TEXT,
+    after TEXT,
+    createdAt TEXT NOT NULL
+  );
+  CREATE INDEX changes_task ON changes (taskId);
+
+  CREATE TABLE settings (
+    workspaceId TEXT NOT NULL,
+    key TEXT NOT NULL,
+    value TEXT NOT NULL,
+    PRIMARY KEY (workspaceId, key)
+  );
+  `,
+];
+
+export interface MigrateOptions {
+  /** Keeps a copy of the database as it is, before an existing one changes */
+  backup: (version: number) => Promise<void>;
+  // Other than MIGRATIONS only in tests
+  migrations?: readonly string[];
+}
+
+/** Brings the database to the current version, one step per transaction */
+export function migrate(
+  database: Database,
+  { backup, migrations = MIGRATIONS }: MigrateOptions,
+): Promise<void> {
+  return database.use(async (connection) => {
+    const [{ user_version: version }] = await connection.all<{
+      user_version: number;
+    }>("PRAGMA user_version");
+    if (version > migrations.length) {
+      throw new Error(
+        `The database (version ${version}) is from a newer app, update DAEX`,
+      );
+    }
+    // Off by default in SQLite
+    await connection.exec("PRAGMA foreign_keys = ON");
+    if (version === migrations.length) return;
+    if (version > 0) await backup(version);
+    for (let next = version; next < migrations.length; next++) {
+      await inTransaction(connection, async () => {
+        await connection.exec(migrations[next]);
+        await connection.exec(`PRAGMA user_version = ${next + 1}`);
+      });
+    }
+  });
+}
