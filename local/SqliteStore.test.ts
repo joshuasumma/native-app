@@ -355,6 +355,7 @@ describe("transactions", () => {
       },
       run: async () => 0,
       all: async () => [],
+      close: async () => {},
     };
     await expect(
       new Database(connection).transaction(async () => {

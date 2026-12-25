@@ -11,6 +11,7 @@ export interface SqlConnection {
   /** Returns the number of changed rows */
   run(sql: string, params?: SqlValue[]): Promise<number>;
   all<T>(sql: string, params?: SqlValue[]): Promise<T[]>;
+  close(): Promise<void>;
 }
 
 /**
@@ -20,11 +21,28 @@ export interface SqlConnection {
  */
 export class Database {
   private last: Promise<unknown> = Promise.resolve();
+  private closing: Promise<void> | null = null;
 
   constructor(private readonly connection: SqlConnection) {}
 
+  get isClosed() {
+    return this.closing !== null;
+  }
+
+  /** For locking: after what is running, and nothing afterwards */
+  close(): Promise<void> {
+    if (!this.closing) {
+      this.closing = this.last.then(() => this.connection.close());
+      this.last = this.closing.catch(() => {});
+    }
+    return this.closing;
+  }
+
   /** Runs `work` once everything asked for before is done */
   use<T>(work: (connection: SqlConnection) => Promise<T>): Promise<T> {
+    if (this.closing) {
+      return Promise.reject(new Error("The database is closed"));
+    }
     const result = this.last.then(() => work(this.connection));
     this.last = result.catch(() => {});
     return result;

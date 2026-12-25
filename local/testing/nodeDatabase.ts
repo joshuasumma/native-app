@@ -19,6 +19,7 @@ export function memoryDatabase(): Database {
         .prepare(sql)
         .all(...params)
         .map((row) => ({ ...row })) as T[],
+    close: async () => db.close(),
   };
   return new Database(connection);
 }

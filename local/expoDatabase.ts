@@ -1,22 +1,24 @@
 import { deleteDatabaseAsync, openDatabaseAsync } from "expo-sqlite";
 import { Database, SqlConnection } from "./database";
 import { migrate } from "./migrations";
+import { openOnce } from "./openOnce";
 
 /**
- * Opens the encrypted database of a workspace. The key (32 bytes as hex) comes
- * from the key management, which is still to be built.
+ * Opens the encrypted database of a workspace with the key from the KeyVault.
+ * Close it to lock.
  */
-export async function openEncryptedDatabase(
-  name: string,
-  key: string,
-): Promise<Database> {
+export const openEncryptedDatabase = openOnce(open);
+
+async function open(name: string, key: string): Promise<Database> {
   if (!/^[0-9a-f]{64}$/i.test(key)) throw new Error("Not a database key");
-  const db = await openDatabaseAsync(name);
+  // Its own: a shared connection that is open already ignores the key
+  const db = await openDatabaseAsync(name, { useNewConnection: true });
   const connection: SqlConnection = {
     exec: (sql) => db.execAsync(sql),
     run: async (sql, params = []) => (await db.runAsync(sql, params)).changes,
     all: <T>(sql: string, params = [] as (string | number | null)[]) =>
       db.getAllAsync<T>(sql, params),
+    close: () => db.closeAsync(),
   };
   try {
     await connection.exec(`PRAGMA key = "x'${key}'"`);
