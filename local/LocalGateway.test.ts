@@ -45,6 +45,20 @@ describe("LocalGateway", () => {
       id: task.id,
       data: { id: task.id, description: "Text", timeEffort: 5400 },
     });
+    const waits = { waitingFor: "Anna", followUpAt: "2026-12-31" };
+    const planned = { plannedWeek: "2026-12-28", remainingEffort: 1800 };
+    expect(
+      await ask("updateTask", {
+        id: many[0].id,
+        data: { id: many[0].id, kanbanStatus: "WAITING", ...waits, ...planned },
+      }),
+    ).toMatchObject({ ...waits, ...planned });
+    expect(await ask("getWeek", { date: "2026-12-30" })).toMatchObject({
+      week: "2026-12-28",
+      // The calendar is not on the device
+      ...{ hoursFrom: "unknown", availableMinutes: null },
+      ...{ planned: [], waiting: [{ id: many[0].id, waitingFor: "Anna" }] },
+    });
     // Nothing else changes
     expect(changed).toMatchObject({
       title: "Eins",

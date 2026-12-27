@@ -14,6 +14,7 @@ import {
   invalid,
   isProtocolEvent,
   LoadedTask,
+  loadWeek,
   NewTask,
   notFound,
   PROTOCOL,
@@ -71,15 +72,21 @@ export interface GatewayOptions {
   onCommit?: () => void;
 }
 
+const toSeconds = (minutes: number | null) =>
+  minutes === null ? null : minutes * 60;
+
 /** The server's shape of a task; its effort is in seconds */
 const toTask = ({ id, ownerId, fields, createdAt, updatedAt }: TaskRecord) => {
-  const { timeEffortMinutes, dueDate, areaId: _, ...rest } = fields;
+  const { timeEffortMinutes, remainingEffortMinutes, dueDate, ...others } =
+    fields;
+  const { areaId: _, ...rest } = others;
   return {
     ...rest,
     id,
     ownerId,
     dueDate: dueDate?.toISOString() ?? null,
-    timeEffort: timeEffortMinutes === null ? null : timeEffortMinutes * 60,
+    timeEffort: toSeconds(timeEffortMinutes),
+    remainingEffort: toSeconds(remainingEffortMinutes),
     // Delegating needs other users
     delegatedStatus: "OPEN" as const,
     createdAt: createdAt.toISOString(),
@@ -163,6 +170,7 @@ type TaskInput = NonNullable<RequestOf<"createTask">["noteData"]> & {
 const toFields = ({
   dueDate,
   timeEffort,
+  remainingEffort,
   ...rest
 }: TaskInput): Partial<TaskFields> => ({
   ...rest,
@@ -171,6 +179,10 @@ const toFields = ({
   }),
   ...(timeEffort !== undefined && {
     timeEffortMinutes: Math.round(timeEffort / 60),
+  }),
+  ...(remainingEffort !== undefined && {
+    remainingEffortMinutes:
+      remainingEffort === null ? null : Math.round(remainingEffort / 60),
   }),
 });
 
@@ -355,6 +367,9 @@ export class LocalGateway {
       await this.commit(deleteSubtasks(await this.load(id), data.ids));
       return { ids: data.ids };
     },
+
+    getWeek: ({ date }) =>
+      loadWeek(this.store, LOCAL_USER_ID, { date, now: this.now() }),
 
     getAreas: async () => (await this.areas()).map(toArea),
 

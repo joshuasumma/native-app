@@ -95,6 +95,13 @@ export const MIGRATIONS: readonly string[] = [
   -- On the server with other people: changed there, not here
   ALTER TABLE areas ADD COLUMN isShared INTEGER NOT NULL DEFAULT 0;
   `,
+  `
+  -- Days as YYYY-MM-DD, a week by its Monday
+  ALTER TABLE tasks ADD COLUMN plannedWeek TEXT;
+  ALTER TABLE tasks ADD COLUMN remainingEffortMinutes INTEGER;
+  ALTER TABLE tasks ADD COLUMN waitingFor TEXT;
+  ALTER TABLE tasks ADD COLUMN followUpAt TEXT;
+  `,
 ];
 
 export interface MigrateOptions {

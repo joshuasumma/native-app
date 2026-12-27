@@ -7,6 +7,7 @@ import {
   DaexExport,
   DaexStore,
   DatedSubtask,
+  DoneTask,
   LoadedArchivedTask,
   LoadedArea,
   LoadedTask,
@@ -185,6 +186,10 @@ export class SqliteStore implements DaexStore {
         dueDate: toDate(task.dueDate),
         timeEffortMinutes: task.timeEffortMinutes,
         kanbanStatus: task.kanbanStatus,
+        plannedWeek: task.plannedWeek,
+        remainingEffortMinutes: task.remainingEffortMinutes,
+        waitingFor: task.waitingFor,
+        followUpAt: task.followUpAt,
         createdAt: new Date(task.createdAt),
         updatedAt: new Date(task.updatedAt),
         isOwner: true,
@@ -314,6 +319,12 @@ export class SqliteStore implements DaexStore {
         importance: row.importance,
         dueDate: toDate(row.dueDate),
         timeEffortMinutes: row.timeEffortMinutes,
+        kanbanStatus: row.kanbanStatus,
+        plannedWeek: row.plannedWeek,
+        remainingEffortMinutes: row.remainingEffortMinutes,
+        waitingFor: row.waitingFor,
+        followUpAt: row.followUpAt,
+        isOwner: true,
         projectNames: [],
       }));
     });
@@ -326,6 +337,28 @@ export class SqliteStore implements DaexStore {
 
   async listCurrentObjectives(): Promise<ObjectiveSummary[]> {
     return [];
+  }
+
+  // Without the calendar, a free time would be wrong
+  async getPlanning(): Promise<null> {
+    return null;
+  }
+
+  listDoneTasks(userId: string, from: Date): Promise<DoneTask[]> {
+    return this.database.use(async (db) => {
+      const rows = await db.all<TaskRow>(
+        `SELECT * FROM tasks
+         WHERE workspaceId = ? AND ownerId = ? AND archiveType = 'COMPLETED'
+           AND archivedAt >= ?
+         ORDER BY archivedAt, rowid`,
+        [this.workspaceId, userId, from.toISOString()],
+      );
+      return rows.map((row) => ({
+        completedAt: new Date(row.archivedAt!),
+        timeEffortMinutes: row.timeEffortMinutes,
+        plannedWeek: row.plannedWeek,
+      }));
+    });
   }
 
   getTimeZone(): Promise<string> {
@@ -493,7 +526,7 @@ export class SqliteStore implements DaexStore {
 
       const data: DaexExport = {
         format: "daex-export",
-        version: 3,
+        version: 4,
         exportedAt: this.now().toISOString(),
         areas: areas.map((row) => ({ ...row })),
         tasks: tasks.map((row) => ({

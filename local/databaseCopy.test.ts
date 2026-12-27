@@ -60,10 +60,11 @@ beforeEach(async () => {
   database = fileDatabase(path(NAME));
   await migrate(database, { backup: async () => {} });
   await database.use((db) =>
-    db.exec(`INSERT INTO tasks VALUES
-      ('t1', 'local', 'me', 'Jetzt', NULL, 50, 50, NULL, NULL, 'OPEN', 'OPEN',
-       'OPEN', 'OPEN', NULL, '2026-12-25T10:00:00.000Z',
-       '2026-12-25T10:00:00.000Z', NULL, NULL, NULL)`),
+    db.exec(`INSERT INTO tasks
+      (id, workspaceId, ownerId, title, urgency, importance, kanbanStatus,
+       scheduledStatus, activeStatus, storeStatus, createdAt, updatedAt) VALUES
+      ('t1', 'local', 'me', 'Jetzt', 50, 50, 'OPEN', 'OPEN', 'OPEN', 'OPEN',
+       '2026-12-25T10:00:00.000Z', '2026-12-25T10:00:00.000Z')`),
   );
 });
 

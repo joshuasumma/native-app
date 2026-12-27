@@ -302,6 +302,32 @@ describe("migrations", () => {
     expect((await store.loadTask("me", "old"))!.fields.areaId).toBe("a");
   });
 
+  // As version 4 wrote it
+  it("still reads a database of version 4", async () => {
+    const database = memoryDatabase();
+    await migrate(database, {
+      backup: noBackup,
+      migrations: MIGRATIONS.slice(0, 4),
+    });
+    const at = "2026-12-25T10:00:00.000Z";
+    await database.use((db) =>
+      db.exec(`INSERT INTO tasks VALUES
+        ('old', 'local', 'me', 'Alt', NULL, 50, 50, NULL, 30, 'OPEN', 'OPEN',
+         'OPEN', 'OPEN', NULL, '${at}', '${at}', NULL, NULL, NULL)`),
+    );
+    await migrate(database, { backup: async () => {} });
+    const store = new SqliteStore(database, { workspaceId: "local" });
+    const task = (await store.loadTask("me", "old"))!;
+    expect(task.fields).toMatchObject({
+      ...{ timeEffortMinutes: 30, remainingEffortMinutes: null },
+      ...{ plannedWeek: null, waitingFor: null, followUpAt: null },
+    });
+    await store.commit(actor, updateTask(task, { plannedWeek: "2026-12-28" }));
+    expect((await store.loadTask("me", "old"))!.fields.plannedWeek).toBe(
+      "2026-12-28",
+    );
+  });
+
   const next = [...MIGRATIONS, "CREATE TABLE added (id TEXT)"];
 
   it("copies an existing database before changing it", async () => {
