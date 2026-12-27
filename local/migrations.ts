@@ -62,6 +62,19 @@ export const MIGRATIONS: readonly string[] = [
     PRIMARY KEY (workspaceId, key)
   );
   `,
+  `
+  -- The log becomes the queue of the sync. opId: so the server carries nothing
+  -- out twice. sent: nothing left to do, also for what was emptied
+  ALTER TABLE changes ADD COLUMN opId TEXT NOT NULL DEFAULT '';
+  ALTER TABLE changes ADD COLUMN sent INTEGER NOT NULL DEFAULT 0;
+  -- { reason, message } if the server did not carry it out
+  ALTER TABLE changes ADD COLUMN rejected TEXT;
+  UPDATE changes SET
+    opId = lower(hex(randomblob(16))),
+    sent = before IS NULL AND after IS NULL;
+  CREATE UNIQUE INDEX changes_op ON changes (opId);
+  CREATE INDEX changes_queue ON changes (workspaceId, seq) WHERE sent = 0;
+  `,
 ];
 
 export interface MigrateOptions {

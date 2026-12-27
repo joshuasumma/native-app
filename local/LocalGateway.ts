@@ -57,6 +57,8 @@ export interface GatewayOptions {
   store: SqliteStore;
   newId: () => string;
   now?: () => Date;
+  /** After every change, for the sync */
+  onCommit?: () => void;
 }
 
 /** The server's shape of a task; its effort is in seconds */
@@ -156,11 +158,13 @@ export class LocalGateway {
   private readonly store: SqliteStore;
   private readonly newId: () => string;
   private readonly now: () => Date;
+  private readonly onCommit: () => void;
 
   constructor(options: GatewayOptions) {
     this.store = options.store;
     this.newId = options.newId;
     this.now = options.now ?? (() => new Date());
+    this.onCommit = options.onCommit ?? (() => {});
   }
 
   /** `event` and `payload` come from the WebView: assume nothing about them */
@@ -313,8 +317,10 @@ export class LocalGateway {
     return record;
   }
 
-  private commit(changes: Change[]) {
-    return this.store.commit(this.actor, changes);
+  private async commit(changes: Change[]) {
+    const results = await this.store.commit(this.actor, changes);
+    if (changes.length) this.onCommit();
+    return results;
   }
 
   private async create(tasks: NewTask[]) {

@@ -27,7 +27,7 @@ const FIELDS = [
   ...(Object.keys(NEW_TASK) as (keyof typeof NEW_TASK)[]),
 ] as const;
 
-type TaskRow = Omit<TaskFields, "dueDate"> & {
+export type TaskRow = Omit<TaskFields, "dueDate"> & {
   id: string;
   dueDate: string | null;
   ownerId: string;
@@ -37,7 +37,7 @@ type TaskRow = Omit<TaskFields, "dueDate"> & {
   archivedAt: string | null;
 };
 
-interface LogRow {
+export interface LogRow {
   seq: number;
   userId: string;
   source: string;
@@ -47,6 +47,9 @@ interface LogRow {
   before: string | null;
   after: string | null;
   createdAt: string;
+  opId: string;
+  sent: number;
+  rejected: string | null;
 }
 
 interface SubtaskRow {
@@ -70,13 +73,21 @@ const toFields = (row: TaskRow) =>
   ) as unknown as TaskFields;
 
 /** The given fields as column names and values */
-const columnsOf = (fields: Partial<TaskFields>) => {
+export const columnsOf = (fields: Partial<TaskFields>) => {
   const names = FIELDS.filter((name) => fields[name] !== undefined);
   return { names, values: names.map((name) => toSql(fields[name]!)) };
 };
 
-/** Settings of this device only, e.g. where it saves its backups */
-const DEVICE_SETTINGS = "backup.";
+/** Settings of this device only: where it saves its backups, its way to the server */
+const isDeviceSetting = (key: string) => /^(backup|sync)\./.test(key);
+
+/** The account the log is sent to, now or last: { server, accountId } */
+export const SYNC_ACCOUNT = "sync.account";
+/** When something of the server's was last taken over; not in the log */
+export const ADOPTED_AT = "backup.adoptedAt";
+
+/** Ids of operations; made by the database, like in its migration */
+const NEW_OP_ID = "lower(hex(randomblob(16)))";
 
 export type ArchiveType = "COMPLETED" | "DELETED";
 
@@ -98,7 +109,7 @@ export interface SubtaskRecord {
   createdAt: Date;
 }
 
-const toRecord = (row: TaskRow): TaskRecord => ({
+export const toRecord = (row: TaskRow): TaskRecord => ({
   id: row.id,
   ownerId: row.ownerId,
   fields: toFields(row),
@@ -108,6 +119,13 @@ const toRecord = (row: TaskRow): TaskRecord => ({
     ? { type: row.archiveType, at: new Date(row.archivedAt!) }
     : null,
 });
+
+/** Without what else is kept about it, e.g. the address of its owner */
+function toExportedAccount(value: string | undefined): DaexExport["sync"] {
+  if (!value) return null;
+  const { server, accountId } = JSON.parse(value);
+  return { server, accountId };
+}
 
 export interface SqliteStoreOptions {
   workspaceId: string;
@@ -316,7 +334,8 @@ export class SqliteStore implements DaexStore {
 
   /**
    * Removes what has been in the trash for longer than TRASH_DAYS, its content
-   * in the log included. The log keeps that there was a change, for the sync.
+   * in the log included. What the server still has to learn stays until it has
+   * been sent.
    */
   purgeTrash(): Promise<void> {
     const before = new Date(this.now().getTime() - TRASH_DAYS * 86_400_000);
@@ -324,9 +343,14 @@ export class SqliteStore implements DaexStore {
       WHERE workspaceId = ? AND archiveType = 'DELETED' AND archivedAt < ?`;
     const params = [this.workspaceId, before.toISOString()];
     return this.database.transaction(async (db) => {
+      const [account] = await db.all(
+        "SELECT 1 FROM settings WHERE workspaceId = ? AND key = ?",
+        [this.workspaceId, SYNC_ACCOUNT],
+      );
       await db.run(
-        `UPDATE changes SET before = NULL, after = NULL
-         WHERE taskId IN (${expired})`,
+        `UPDATE changes
+         SET before = NULL, after = NULL, rejected = NULL, sent = 1
+         WHERE taskId IN (${expired}) ${account ? "AND sent = 1" : ""}`,
         params,
       );
       await db.run(`DELETE FROM tasks WHERE id IN (${expired})`, params);
@@ -398,7 +422,7 @@ export class SqliteStore implements DaexStore {
 
       const data: DaexExport = {
         format: "daex-export",
-        version: 1,
+        version: 2,
         exportedAt: this.now().toISOString(),
         tasks: tasks.map((row) => ({
           ...toFields(row),
@@ -428,11 +452,17 @@ export class SqliteStore implements DaexStore {
           before: json(row.before),
           after: json(row.after),
           createdAt: row.createdAt,
+          opId: row.opId,
+          sent: row.sent === 1,
+          rejected: json(row.rejected),
         })),
         settings: Object.fromEntries(
           settings
-            .filter(({ key }) => !key.startsWith(DEVICE_SETTINGS))
+            .filter(({ key }) => !isDeviceSetting(key))
             .map(({ key, value }) => [key, value]),
+        ),
+        sync: toExportedAccount(
+          settings.find(({ key }) => key === SYNC_ACCOUNT)?.value,
         ),
       };
       return { data, lastSeq: changes.at(-1)?.seq ?? 0 };
@@ -481,11 +511,23 @@ export class SqliteStore implements DaexStore {
           ...change,
           before: text(change.before),
           after: text(change.after),
+          opId: change.opId ?? "",
+          sent: change.sent ? 1 : 0,
+          rejected: text(change.rejected),
           workspaceId,
         });
+        if (change.opId === null) {
+          await db.run(
+            `UPDATE changes SET opId = ${NEW_OP_ID} WHERE opId = ''`,
+          );
+        }
+      }
+      if (data.sync) {
+        const value = JSON.stringify(data.sync);
+        await insert("settings", { workspaceId, key: SYNC_ACCOUNT, value });
       }
       for (const [key, value] of Object.entries(data.settings)) {
-        if (key.startsWith(DEVICE_SETTINGS)) continue;
+        if (isDeviceSetting(key)) continue;
         await insert("settings", { workspaceId, key, value });
       }
     });
@@ -699,8 +741,8 @@ export class SqliteStore implements DaexStore {
     await db.run(
       `INSERT INTO changes
          (workspaceId, userId, source, client, action, taskId,
-          before, after, createdAt)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+          before, after, createdAt, opId)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ${NEW_OP_ID})`,
       [
         this.workspaceId,
         actor.userId,

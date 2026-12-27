@@ -1,4 +1,4 @@
-import { SqliteStore } from "./SqliteStore";
+import { ADOPTED_AT, SqliteStore } from "./SqliteStore";
 
 /**
  * Backups of the device: on demand into a folder, automatically into a chosen
@@ -51,7 +51,7 @@ export class BackupService {
     const age = first ? this.now().getTime() - first.getTime() : 0;
     return {
       lastAt: at ? new Date(at) : null,
-      changed: first !== null,
+      changed: await this.isChanged(),
       due: age >= REMIND_AFTER_DAYS * 86_400_000,
       automatic: !folders.keepsAccess
         ? "unsupported"
@@ -105,10 +105,7 @@ export class BackupService {
     return this.oneAtATime(async () => {
       const folder = await this.ports.store.getSetting("backup.folder");
       if (!folder) return;
-      const seq = await this.savedSeq();
-      if (await this.ports.store.firstChangeAfter(seq)) {
-        await this.saveAutomatic(folder);
-      }
+      if (await this.isChanged()) await this.saveAutomatic(folder);
     });
   }
 
@@ -125,7 +122,17 @@ export class BackupService {
     const { data, lastSeq } = await store.exportData();
     await folders.write(folder, name, await seal(JSON.stringify(data)));
     await store.setSetting("backup.seq", String(lastSeq));
-    await store.setSetting("backup.at", this.now().toISOString());
+    await store.setSetting("backup.at", data.exportedAt);
+  }
+
+  /** Here, or by the sync */
+  private async isChanged() {
+    const { store } = this.ports;
+    if (await store.firstChangeAfter(await this.savedSeq())) return true;
+    const adoptedAt = await store.getSetting(ADOPTED_AT);
+    const savedAt = await store.getSetting("backup.at");
+    // Both ISO; the same moment may have been too late for the backup
+    return adoptedAt !== null && adoptedAt >= (savedAt ?? "");
   }
 
   private async savedSeq() {

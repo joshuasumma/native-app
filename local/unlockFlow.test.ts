@@ -1,3 +1,4 @@
+import { parseExport } from "daex-core";
 import { describe, expect, it, vi } from "vitest";
 import { Database } from "./database";
 import { KeyVault, VaultStatus } from "./keys";
@@ -147,7 +148,10 @@ describe("unlockFlow", () => {
     await screen().input!.submit("bad");
     expect(screen().error).toContain("gehört nicht");
     await screen().input!.submit("good");
-    expect(importInto).toHaveBeenCalledWith({ key: "new" }, JSON.parse(EXPORT));
+    expect(importInto).toHaveBeenCalledWith(
+      { key: "new" },
+      parseExport(EXPORT),
+    );
     expect(entered).toEqual([{ key: "new" }]);
     // Nothing was there to replace
     expect(confirm).not.toHaveBeenCalled();

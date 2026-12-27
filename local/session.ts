@@ -7,8 +7,10 @@ import { openEncryptedDatabase } from "./expoDatabase";
 import { deviceFolders } from "./expoFolders";
 import { deviceKeyVault } from "./expoKeys";
 import { graceMinutes, LockTimer } from "./lock";
-import { LocalGateway } from "./LocalGateway";
+import { LOCAL_USER_ID, LocalGateway } from "./LocalGateway";
 import { SqliteStore } from "./SqliteStore";
+import { SyncService } from "./SyncService";
+import { SyncStore } from "./SyncStore";
 
 /** The one workspace there is so far */
 const DATABASE = "daex.db";
@@ -22,8 +24,9 @@ export const openDatabase = async (key: string) => {
   return database;
 };
 
-const storeFor = (database: Database) =>
-  new SqliteStore(database, { workspaceId: "local" });
+const WORKSPACE = { workspaceId: "local" };
+
+const storeFor = (database: Database) => new SqliteStore(database, WORKSPACE);
 
 export const importInto = (
   database: Database,
@@ -34,6 +37,9 @@ export const importInto = (
 export interface Session {
   gateway: LocalGateway;
   backup: BackupService;
+  sync: SyncService;
+  /** Tasks the sync has changed, until the next call replaces the listener */
+  onTasksChanged: (listener: ((taskIds: string[]) => void) | null) => void;
   lock: LockTimer;
   setGraceMinutes: (minutes: number) => Promise<void>;
   /** For locking: nothing reads the database afterwards */
@@ -49,14 +55,35 @@ export async function startSession(
   const lock = new LockTimer(
     graceMinutes(await store.getSetting("lock.graceMinutes")),
   );
+  let changed: ((taskIds: string[]) => void) | null = null;
+  const sync = new SyncService({
+    store: new SyncStore(database, {
+      ...WORKSPACE,
+      userId: LOCAL_USER_ID,
+      newId: randomUUID,
+    }),
+    fetch,
+    onAdopted: (taskIds) => changed?.(taskIds),
+  });
   return {
+    sync,
+    onTasksChanged: (listener) => {
+      changed = listener;
+    },
     lock,
     setGraceMinutes: async (minutes) => {
       await store.setSetting("lock.graceMinutes", String(minutes));
       lock.minutes = minutes;
     },
-    close: () => database.close(),
-    gateway: new LocalGateway({ store, newId: randomUUID }),
+    close: () => {
+      sync.stop();
+      return database.close();
+    },
+    gateway: new LocalGateway({
+      store,
+      newId: randomUUID,
+      onCommit: () => sync.syncSoon(),
+    }),
     backup: new BackupService({
       store,
       folders: {

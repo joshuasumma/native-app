@@ -240,7 +240,9 @@ describe("migrations", () => {
           ('sub', 'local', 'old', 'Teil', 1, '2026-12-25T10:00:00.000Z');
         INSERT INTO changes VALUES
           (1, 'local', 'me', 'app', NULL, 'task.create', 'old', NULL,
-           '{"title":"Alt"}', '2026-12-25T10:00:00.000Z');
+           '{"title":"Alt"}', '2026-12-25T10:00:00.000Z'),
+          (2, 'local', 'me', 'app', NULL, 'task.create', 'emptied', NULL,
+           NULL, '2026-12-25T10:00:00.000Z');
         INSERT INTO settings VALUES ('local', 'timeZone', 'Asia/Tokyo')`),
     );
     await migrate(database, { backup: async () => {} });
@@ -254,8 +256,19 @@ describe("migrations", () => {
     ]);
     expect(await store.getTimeZone()).toBe("Asia/Tokyo");
     expect(
-      await database.use((db) => db.all("SELECT action FROM changes")),
-    ).toEqual([{ action: "task.create" }]);
+      await database.use((db) =>
+        db.all("SELECT taskId, sent, rejected FROM changes ORDER BY seq"),
+      ),
+    ).toEqual([
+      { taskId: "old", sent: 0, rejected: null },
+      // Nothing left to send
+      { taskId: "emptied", sent: 1, rejected: null },
+    ]);
+    const ids = await database.use((db) =>
+      db.all<{ opId: string }>("SELECT DISTINCT opId FROM changes"),
+    );
+    expect(ids).toHaveLength(2);
+    expect(ids[0].opId).toMatch(/^[0-9a-f]{32}$/);
   });
 
   const next = [...MIGRATIONS, "CREATE TABLE added (id TEXT)"];

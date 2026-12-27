@@ -1,4 +1,4 @@
-import React, { useEffect, useRef, useState } from "react";
+import React, { useCallback, useEffect, useRef, useState } from "react";
 import { ActivityIndicator, Alert, BackHandler, Platform } from "react-native";
 import { Edge, SafeAreaView } from "react-native-safe-area-context";
 import { WebView, WebViewMessageEvent } from "react-native-webview";
@@ -7,6 +7,7 @@ import { Asset } from "expo-asset";
 import { File } from "expo-file-system";
 import * as Linking from "expo-linking";
 import { LocalGateway } from "@/local/LocalGateway";
+import type { Session } from "@/local/session";
 
 /**
  * The interface, loaded from the app itself. It gets to the database only
@@ -34,9 +35,11 @@ const openAfterAsking = (url: string) => {
 
 export function DaexWebView({
   gateway,
+  onTasksChanged,
   onOpenBackup,
 }: {
   gateway: LocalGateway;
+  onTasksChanged: Session["onTasksChanged"];
   onOpenBackup: () => void;
 }) {
   const webViewRef = useRef<WebView>(null);
@@ -72,16 +75,20 @@ export function DaexWebView({
     return false;
   };
 
-  // The answer to requestNative in the frontend's nativeBridge.ts
-  const respond = (requestId: string, data: unknown) => {
-    const response = { type: "RESPONSE", requestId, ok: true, data };
+  // To onNativeMessage in the frontend's nativeBridge.ts
+  const send = useCallback((message: object) => {
     // Stringified twice: once for the message, once as a JS string literal
     webViewRef.current?.injectJavaScript(
       `window.dispatchEvent(new MessageEvent("message", { data: ${JSON.stringify(
-        JSON.stringify(response),
+        JSON.stringify(message),
       )} })); true;`,
     );
-  };
+  }, []);
+
+  useEffect(() => {
+    onTasksChanged((ids) => send({ type: "TASKS_CHANGED", ids }));
+    return () => onTasksChanged(null);
+  }, [onTasksChanged, send]);
 
   const onMessage = async (event: WebViewMessageEvent) => {
     let message;
@@ -95,10 +102,12 @@ export function DaexWebView({
     if (message?.type !== "LOCAL_REQUEST") return;
     if (typeof message.requestId !== "string") return;
     // Never fails, and checks event and payload itself
-    respond(
-      message.requestId,
-      await gateway.handle(message.event, message.payload),
-    );
+    send({
+      type: "RESPONSE",
+      requestId: message.requestId,
+      ok: true,
+      data: await gateway.handle(message.event, message.payload),
+    });
   };
 
   const reload = () => {
