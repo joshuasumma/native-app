@@ -4,9 +4,12 @@ import { DatabaseSync } from "node:sqlite";
 import { Database, SqlConnection } from "../database";
 
 /** For the tests: an unencrypted database in memory */
-export function memoryDatabase(): Database {
+export const memoryDatabase = () => fileDatabase(":memory:");
+
+/** The same in a file */
+export function fileDatabase(path: string): Database {
   // Off as in SQLite on the device, Node alone has them on
-  const db = new DatabaseSync(":memory:", {
+  const db = new DatabaseSync(path, {
     enableForeignKeyConstraints: false,
   });
   const connection: SqlConnection = {

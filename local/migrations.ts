@@ -71,11 +71,14 @@ export interface MigrateOptions {
   migrations?: readonly string[];
 }
 
-/** Brings the database to the current version, one step per transaction */
+/**
+ * Brings the database to the current version, one step per transaction. Tells
+ * whether there was anything to do.
+ */
 export function migrate(
   database: Database,
   { backup, migrations = MIGRATIONS }: MigrateOptions,
-): Promise<void> {
+): Promise<"current" | "updated"> {
   return database.use(async (connection) => {
     const [{ user_version: version }] = await connection.all<{
       user_version: number;
@@ -86,7 +89,7 @@ export function migrate(
       );
     }
     try {
-      if (version === migrations.length) return;
+      if (version === migrations.length) return "current";
       if (version > 0) await backup(version);
       // Off while the schema changes: rebuilding a table drops the old one,
       // which would delete everything that refers to it
@@ -103,6 +106,7 @@ export function migrate(
           await connection.exec(`PRAGMA user_version = ${next + 1}`);
         });
       }
+      return "updated";
     } finally {
       // Off by default in SQLite
       await connection.exec("PRAGMA foreign_keys = ON");
