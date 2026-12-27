@@ -152,12 +152,15 @@ describe("SyncService", () => {
   });
 
   it("keeps what is done while the server answers", async () => {
-    const { create, rename, connect, sync, titles } = await newPhone();
+    const phone = await newPhone();
+    const { create, rename, connect, sync, titles, adopted } = phone;
     await connect();
     const id = await create("A");
     server.meanwhile = () => rename(id, "Inzwischen");
     await sync.syncNow();
     expect(await titles()).toEqual(["Inzwischen"]);
+    // Not even for a moment did it look like before
+    expect(adopted).toEqual([]);
     // The change asked for another round itself
     expect(server.task(id).fields.title).toBe("Inzwischen");
   });
@@ -223,6 +226,22 @@ describe("SyncService", () => {
     const { length } = server.requests;
     await vi.advanceTimersByTimeAsync(3_600_000);
     expect(server.requests).toHaveLength(length);
+  });
+
+  it("refuses an answer for a connection that has ended", async () => {
+    const { connect, sync, syncStore } = await newPhone();
+    await connect();
+    const { token } = (await syncStore.nextBatch())!;
+    await sync.disconnect();
+    const answer = {
+      version: 1 as const,
+      results: [],
+      states: [],
+      more: false,
+    };
+    await expect(
+      syncStore.adopt(token, { ...answer, cursor: "9" }),
+    ).rejects.toThrow("Not connected");
   });
 
   it("tells about what the server refuses, and shows its state", async () => {
