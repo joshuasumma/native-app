@@ -36,15 +36,21 @@ export class TestServer {
   private readonly results = new Map<string, SyncResult>();
   private readonly changedIn = new Map<string, number>();
   private count = 0;
+  private made = 0;
 
   constructor(
     private readonly now: () => Date,
     private readonly page = 200,
   ) {}
 
-  readonly fetch: Fetch = async (url, { headers, body, signal }) => {
-    const message = JSON.parse(body);
+  readonly fetch: Fetch = async (url, init) => {
+    const { method, headers, body, signal } = init;
+    const message = body ? JSON.parse(body) : null;
     const token = headers.Authorization?.replace("Bearer ", "");
+    if (method === "DELETE") {
+      this.tokens.delete(token ?? "");
+      return { status: 204, text: async () => "" };
+    }
     this.requests.push({ url, token, message });
     const fail = this.failNext;
     this.failNext = null;
@@ -72,7 +78,7 @@ export class TestServer {
       if (message.code !== this.code) {
         return { status: 404, body: { message: "The code is wrong" } };
       }
-      const created = `token-${this.tokens.size + 1}`;
+      const created = `token-${++this.made}`;
       this.tokens.add(created);
       const account = { id: this.accountId, email: "ich@example.org" };
       return { status: 201, body: { token: created, account } };

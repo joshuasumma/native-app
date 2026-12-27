@@ -2,11 +2,12 @@ import React, { useCallback, useEffect, useState } from "react";
 import { Alert, Pressable, ScrollView, Text, View } from "react-native";
 import { SafeAreaView } from "react-native-safe-area-context";
 import { Button, styles } from "@/components/LocalGate";
+import { SyncSection } from "@/components/SyncSection";
 import { BackupStatus } from "@/local/BackupService";
 import { GRACE_CHOICES } from "@/local/lock";
 import { Session } from "@/local/session";
 
-/** The backup and the lock: what the app decides, not the WebView */
+/** The backup, the sync and the lock: what the app decides, not the WebView */
 export function BackupScreen({
   session,
   onLock,
@@ -57,7 +58,11 @@ export function BackupScreen({
 
   return (
     <SafeAreaView style={styles.page}>
-      <ScrollView contentContainerStyle={styles.content}>
+      <ScrollView
+        contentContainerStyle={styles.content}
+        keyboardShouldPersistTaps="handled"
+        automaticallyAdjustKeyboardInsets
+      >
         <Text style={styles.title}>Sicherung</Text>
         <Text style={styles.text}>
           Die Sicherung ist verschlüsselt. Zum Einspielen brauchst du deinen
@@ -103,6 +108,7 @@ export function BackupScreen({
           disabled={busy}
           onPress={exportOpen}
         />
+        <SyncSection session={session} onBackup={refresh} />
         <Text style={styles.title}>Sperre</Text>
         <Text style={styles.text}>
           DAEX sperrt, wenn du die App länger als so verlässt:

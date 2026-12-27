@@ -49,6 +49,29 @@ export interface Batch {
   more: boolean;
 }
 
+/** What connecting would do; nothing has happened yet */
+export interface Preview {
+  // Tasks only here, copied if `isOther`
+  toServer: number;
+  // Tasks only there
+  toDevice: number;
+  // Here, but deleted for good there
+  toDelete: number;
+  // The tasks were connected to another account before
+  isOther: boolean;
+}
+
+/** What the user did here and the server did not carry out */
+export interface RejectedChange {
+  opId: string;
+  title: string | null;
+  reason: string;
+  // What was written and is not on the server
+  text: string | null;
+  // The task is on this device only
+  isOnlyHere: boolean;
+}
+
 export interface SyncState {
   server: string | null;
   email: string | null;
@@ -117,6 +140,98 @@ export class SyncStore {
       await this.set(db, "sync.token", token);
       await this.set(db, "sync.cursor", null);
       await this.set(db, "sync.lastAt", null);
+    });
+  }
+
+  /** `states`: every task there, gone ones too */
+  preview(
+    { server, accountId }: Account,
+    states: { id: string; isGone: boolean }[],
+  ): Promise<Preview> {
+    return this.database.use(async (db) => {
+      const known = await this.account(db);
+      const isOther =
+        !!known && (known.server !== server || known.accountId !== accountId);
+      const rows = await db.all<{ id: string }>(
+        "SELECT id FROM tasks WHERE workspaceId = ?",
+        [this.options.workspaceId],
+      );
+      const here = new Set(rows.map(({ id }) => id));
+      const there = states.filter((state) => !state.isGone);
+      if (isOther) {
+        return {
+          ...{ toServer: here.size, toDevice: there.length },
+          ...{ toDelete: 0, isOther },
+        };
+      }
+      const knownThere = new Set(states.map(({ id }) => id));
+      return {
+        toServer: [...here].filter((id) => !knownThere.has(id)).length,
+        toDevice: there.filter(({ id }) => !here.has(id)).length,
+        toDelete: states.filter((s) => s.isGone && here.has(s.id)).length,
+        isOther,
+      };
+    });
+  }
+
+  /** The latest first */
+  listRejected(): Promise<RejectedChange[]> {
+    return this.database.use(async (db) => {
+      const rows = await db.all<LogRow & { title: string | null }>(
+        `SELECT changes.*, tasks.title AS title
+         FROM changes LEFT JOIN tasks ON tasks.id = changes.taskId
+         WHERE changes.workspaceId = ? AND rejected IS NOT NULL
+         ORDER BY seq DESC`,
+        [this.options.workspaceId],
+      );
+      return rows.map((row) => {
+        const { reason } = JSON.parse(row.rejected!) as Rejected;
+        const after = JSON.parse(row.after ?? "{}");
+        const texts = [after.title, after.description, after.text];
+        return {
+          opId: row.opId,
+          title: row.title,
+          reason,
+          text: texts.filter(Boolean).join("\n") || null,
+          isOnlyHere:
+            row.title !== null &&
+            row.action === "task.create" &&
+            reason !== "GONE",
+        };
+      });
+    });
+  }
+
+  /**
+   * The user has seen them. Not those of tasks the server did not take: the
+   * note keeps these from being deleted here, see wasRefused.
+   */
+  dismissRejected(): Promise<void> {
+    return this.database.transaction(async (db) => {
+      const { workspaceId } = this.options;
+      await db.run(
+        `UPDATE changes SET rejected = NULL
+         WHERE workspaceId = ? AND rejected IS NOT NULL
+           AND NOT (action = 'task.create'
+             AND json_extract(rejected, '$.reason') <> 'GONE'
+             AND taskId IN (SELECT id FROM tasks))`,
+        [workspaceId],
+      );
+      await db.run(
+        `UPDATE changes SET before = NULL, after = NULL
+         WHERE workspaceId = ? AND sent = 1 AND rejected IS NULL
+           AND taskId NOT IN (SELECT id FROM tasks)`,
+        [workspaceId],
+      );
+    });
+  }
+
+  /** The way to the server, to say goodbye */
+  credentials(): Promise<{ server: string; token: string } | null> {
+    return this.database.use(async (db) => {
+      const token = await this.get(db, "sync.token");
+      const account = await this.account(db);
+      return token && account ? { server: account.server, token } : null;
     });
   }
 

@@ -48,7 +48,10 @@ async function phone() {
   };
   return {
     ...{ database, store, syncStore, sync, ask, adopted },
-    connect: () => sync.connect(URL, server.code, "Handy"),
+    connect: async () => {
+      await sync.prepare(URL, server.code, "Handy");
+      await sync.accept();
+    },
     create: async (title: string): Promise<string> =>
       (await ask("createTask", { noteData: { title } })).id,
     rename: (id: string, title: string) =>
@@ -244,6 +247,75 @@ describe("SyncService", () => {
     ).rejects.toThrow("Not connected");
   });
 
+  it("shows what connecting would do, and does nothing yet", async () => {
+    const { create, sync, titles, ask, store } = await newPhone();
+    const kept = await create("Beide");
+    const deleted = await create("Dort gelöscht");
+    await create("Nur hier");
+    await ask("finishTask", { id: await create("Nur hier, erledigt") });
+    for (const [title, id] of [
+      ["Beide", kept],
+      ["x", deleted],
+      ["Nur dort", "s1"],
+    ]) {
+      server.change(createTasks([{ title }], () => id));
+    }
+    server.remove(deleted);
+    const before = await store.exportData();
+    const { requests } = server;
+    const prepare = () => sync.prepare(URL, server.code, "Handy");
+    expect(await prepare()).toEqual({
+      ...{ toServer: 2, toDevice: 1, toDelete: 1, isOther: false },
+      ...{ server: URL, email: "ich@example.org" },
+    });
+    expect(requests.at(-1)!.message.operations).toEqual([]);
+    expect(await store.exportData()).toEqual(before);
+    expect(await sync.status()).toMatchObject({ server: null });
+
+    await sync.decline();
+    expect(server.tokens.size).toBe(0);
+    await expect(sync.accept()).rejects.toThrow("FAILED");
+
+    // Trying again leaves no device behind either
+    await prepare();
+    await prepare();
+    expect(server.tokens.size).toBe(1);
+    await sync.accept();
+    expect(await titles()).toEqual(["Beide", "Nur dort", "Nur hier"]);
+  });
+
+  it("warns that another account gets copies", async () => {
+    const { create, sync, connect } = await newPhone();
+    await create("A");
+    await connect();
+    await sync.disconnect();
+    expect(server.tokens.size).toBe(0);
+    server.accountId = "account-2";
+    expect(await sync.prepare(URL, server.code, "Handy")).toMatchObject({
+      toServer: 1,
+      isOther: true,
+    });
+  });
+
+  it("lists what was refused until the user has seen it", async () => {
+    const { connect, sync, create, rename, log } = await newPhone();
+    const mine = await create("Fremd belegt");
+    server.foreign.add(mine);
+    await connect();
+    const id = await create("A");
+    await sync.syncNow();
+    server.remove(id);
+    await rename(id, "Verlorener Text");
+    await sync.syncNow();
+    expect(await sync.listRejected()).toMatchObject([
+      { title: null, reason: "GONE", text: "Verlorener Text" },
+      { title: "Fremd belegt", reason: "FORBIDDEN", isOnlyHere: true },
+    ]);
+    await sync.dismissRejected();
+    expect(await sync.listRejected()).toMatchObject([{ isOnlyHere: true }]);
+    expect(JSON.stringify(await log())).not.toContain("Verlorener Text");
+  });
+
   it("tells about what the server refuses, and shows its state", async () => {
     const { connect, sync, create, rename, titles, log } = await newPhone();
     await connect();
@@ -403,7 +475,7 @@ describe("SyncService", () => {
     }
     await connect();
     const sizes = server.requests
-      .slice(1)
+      .slice(2)
       .map(({ message }) => JSON.stringify(message).length);
     expect(sizes.length).toBeGreaterThan(2);
     expect(Math.max(...sizes)).toBeLessThan(1_500_000);
@@ -414,7 +486,7 @@ describe("SyncService", () => {
   it("refuses wrong codes, addresses and other websites", async () => {
     const { sync } = await newPhone();
     const connectTo = (address: string, code = server.code) =>
-      sync.connect(address, code, "Handy");
+      sync.prepare(address, code, "Handy");
     await expect(connectTo(URL, "falsch")).rejects.toMatchObject({
       problem: "CODE",
     });

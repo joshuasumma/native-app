@@ -1,10 +1,19 @@
 import {
   CoreError,
+  isGone,
   parseSyncAnswer,
   SYNC_VERSION,
   SyncAnswer,
 } from "daex-core";
-import { NotConnected, SyncState, SyncStore } from "./SyncStore";
+import {
+  Batch,
+  Connection,
+  NotConnected,
+  Preview,
+  RejectedChange,
+  SyncState,
+  SyncStore,
+} from "./SyncStore";
 
 /**
  * Talks to the DAEX server while the app is unlocked (decision 0016): sends
@@ -24,9 +33,9 @@ const MOST_REQUESTS = 2_000;
 export type Fetch = (
   url: string,
   init: {
-    method: "POST";
+    method: "POST" | "DELETE";
     headers: Record<string, string>;
-    body: string;
+    body?: string;
     signal: AbortSignal;
   },
 ) => Promise<{ status: number; text(): Promise<string> }>;
@@ -51,6 +60,11 @@ export class SyncFailure extends Error {
 export interface SyncStatus extends SyncState {
   running: boolean;
   problem: SyncProblem | null;
+}
+
+export interface Offer extends Preview {
+  server: string;
+  email: string;
 }
 
 export interface SyncPorts {
@@ -82,6 +96,8 @@ export class SyncService {
   private stopped = false;
   private failures = 0;
   private problem: SyncProblem | null = null;
+  // Paired, but not agreed to yet
+  private offered: Connection | null = null;
 
   constructor(private readonly ports: SyncPorts) {
     this.now = ports.now ?? (() => new Date());
@@ -101,13 +117,63 @@ export class SyncService {
     };
   }
 
-  /** With the code from the settings in the browser. Throws SyncFailure */
-  async connect(address: string, code: string, name: string): Promise<void> {
+  /**
+   * First half of connecting, with the code from the settings in the browser:
+   * looks what is there and changes nothing here. Then accept() or decline().
+   * Throws SyncFailure.
+   */
+  async prepare(address: string, code: string, name: string): Promise<Offer> {
+    await this.decline();
+    const connection = await this.pair(address, code, name);
+    this.offered = connection;
+    try {
+      const states = await this.listStates(connection);
+      const preview = await this.ports.store.preview(connection, states);
+      const { server, email } = connection;
+      return { ...preview, server, email };
+    } catch (error) {
+      await this.decline();
+      throw error;
+    }
+  }
+
+  async accept(): Promise<void> {
+    if (!this.offered) throw new SyncFailure("FAILED");
+    const connection = this.offered;
+    await this.ports.store.connect(connection);
+    this.offered = null;
+    this.failures = 0;
+    this.problem = null;
+    await this.syncNow();
+  }
+
+  /** The code is used up, but no device stays behind on the server */
+  async decline(): Promise<void> {
+    const connection = this.offered;
+    this.offered = null;
+    if (connection) await this.leave(connection);
+  }
+
+  listRejected(): Promise<RejectedChange[]> {
+    return this.ports.store.listRejected();
+  }
+
+  async dismissRejected(): Promise<void> {
+    await this.ports.store.dismissRejected();
+    this.tell();
+  }
+
+  private async pair(
+    address: string,
+    code: string,
+    name: string,
+  ): Promise<Connection> {
     const server = serverAddress(address);
-    const { status, body } = await this.post(`${server}/api/sync/pair`, {
-      code: code.trim(),
-      name,
-    });
+    const { status, body } = await this.request(
+      "POST",
+      `${server}/api/sync/pair`,
+      { code: code.trim(), name },
+    );
     if (status === 404 && isAnswer(body)) throw new SyncFailure("CODE");
     if (status === 400) throw new SyncFailure("CODE");
     if (status === 429) throw new SyncFailure("TOO_OFTEN");
@@ -123,19 +189,45 @@ export class SyncService {
     ) {
       throw new SyncFailure(status === 404 ? "ADDRESS" : "FAILED");
     }
-    await this.ports.store.connect({
+    return {
       ...{ server, token },
       accountId: account.id,
       email: String(account.email ?? ""),
-    });
-    this.problem = null;
-    await this.syncNow();
+    };
   }
 
+  /** Asks without sending anything */
+  private async listStates({ server, token }: Connection) {
+    const states: { id: string; isGone: boolean }[] = [];
+    let cursor: string | null = null;
+    for (let i = 0; i < MOST_REQUESTS; i++) {
+      const answer = await this.exchange(server, token, cursor, []);
+      states.push(
+        ...answer.states.map((state) => ({
+          id: state.id,
+          isGone: isGone(state),
+        })),
+      );
+      if (!answer.more) return states;
+      cursor = answer.cursor;
+    }
+    throw new SyncFailure("FAILED");
+  }
+
+  /** If it doesn't work, the device can still be removed in the browser */
+  private async leave({ server, token }: { server: string; token: string }) {
+    await this.request("DELETE", `${server}/api/sync`, null, token).catch(
+      () => {},
+    );
+  }
+
+  /** What is still to be sent waits for the next connection */
   async disconnect(): Promise<void> {
+    const credentials = await this.ports.store.credentials();
     await this.ports.store.disconnect();
     this.abort?.abort();
     await this.running;
+    if (credentials) await this.leave(credentials);
     clearTimeout(this.timer);
     this.failures = 0;
     this.problem = null;
@@ -216,15 +308,7 @@ export class SyncService {
       const batch = await store.nextBatch();
       if (!batch) return false;
       const { server, token, cursor, operations } = batch;
-      const { status, body } = await this.post(
-        `${server}/api/sync`,
-        { version: SYNC_VERSION, now: this.now(), cursor, operations },
-        token,
-      );
-      if (status === 401) throw new SyncFailure("REMOVED");
-      if (status === 409) throw new SyncFailure("OUTDATED");
-      if (status !== 200) throw new SyncFailure("FAILED");
-      const answer = readAnswer(body);
+      const answer = await this.exchange(server, token, cursor, operations);
       const answered = new Set(answer.results.map(({ opId }) => opId));
       if (!operations.every(({ opId }) => answered.has(opId))) {
         throw new SyncFailure("FAILED");
@@ -236,18 +320,41 @@ export class SyncService {
     throw new SyncFailure("FAILED");
   }
 
-  private async post(url: string, message: object, token?: string) {
+  private async exchange(
+    server: string,
+    token: string,
+    cursor: string | null,
+    operations: Batch["operations"],
+  ): Promise<SyncAnswer> {
+    const { status, body } = await this.request(
+      "POST",
+      `${server}/api/sync`,
+      { version: SYNC_VERSION, now: this.now(), cursor, operations },
+      token,
+    );
+    if (status === 401) throw new SyncFailure("REMOVED");
+    if (status === 409) throw new SyncFailure("OUTDATED");
+    if (status !== 200) throw new SyncFailure("FAILED");
+    return readAnswer(body);
+  }
+
+  private async request(
+    method: "POST" | "DELETE",
+    url: string,
+    message: object | null,
+    token?: string,
+  ) {
     const abort = new AbortController();
     this.abort = abort;
     const timeout = setTimeout(() => abort.abort(), TIMEOUT_MS);
     try {
       const response = await this.ports.fetch(url, {
-        method: "POST",
+        method,
         headers: {
           "Content-Type": "application/json",
           ...(token && { Authorization: `Bearer ${token}` }),
         },
-        body: JSON.stringify(message),
+        ...(message && { body: JSON.stringify(message) }),
         signal: abort.signal,
       });
       const text = await response.text();
