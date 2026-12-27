@@ -284,6 +284,21 @@ describe("SyncService", () => {
     expect(await titles()).toEqual(["Beide", "Nur dort", "Nur hier"]);
   });
 
+  it("survives being closed at any moment while connecting", async () => {
+    const { sync } = await newPhone();
+    const early = sync.prepare(URL, server.code, "Handy");
+    await sync.decline();
+    await expect(early).rejects.toThrow("FAILED");
+    expect(server.tokens.size).toBe(0);
+
+    await sync.prepare(URL, server.code, "Handy");
+    const accepted = sync.accept();
+    await sync.decline();
+    await accepted;
+    expect(server.tokens.size).toBe(1);
+    expect(await sync.status()).toMatchObject({ server: URL, problem: null });
+  });
+
   it("warns that another account gets copies", async () => {
     const { create, sync, connect } = await newPhone();
     await create("A");

@@ -1,5 +1,5 @@
 import Constants from "expo-constants";
-import React, { useCallback, useEffect, useState } from "react";
+import React, { useCallback, useEffect, useRef, useState } from "react";
 import { Alert, Text, TextInput } from "react-native";
 import { Button, styles } from "@/components/LocalGate";
 import { Session } from "@/local/session";
@@ -57,6 +57,7 @@ export function SyncSection({
   const [rejected, setRejected] = useState<RejectedChange[]>([]);
   const [form, setForm] = useState<{ address: string; code: string }>();
   const [offer, setOffer] = useState<Offer>();
+  const codeInput = useRef<TextInput>(null);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string>();
 
@@ -187,7 +188,7 @@ export function SyncSection({
                 } auch hier.`
               : ""}
             {
-              "\n\nErledigte und gelöschte Aufgaben zählen mit. Vorher speichert die App eine Sicherung, wenn sich seit der letzten etwas geändert hat.\n\nWer den Server oder seine Datenbank betreibt, kann die Aufgaben dort lesen."
+              "\n\nErledigte und gelöschte Aufgaben zählen mit. Hat sich seit der letzten Sicherung etwas geändert, fragt die App zuerst nach einem Ordner für eine neue.\n\nWer den Server oder seine Datenbank betreibt, kann die Aufgaben dort lesen."
             }
           </Text>
           <Button label="Verbinden" disabled={busy} onPress={connect} />
@@ -209,9 +210,13 @@ export function SyncSection({
             autoCapitalize="none"
             autoCorrect={false}
             keyboardType="url"
+            returnKeyType="next"
+            submitBehavior="submit"
+            onSubmitEditing={() => codeInput.current?.focus()}
           />
           <TextInput
             style={styles.input}
+            ref={codeInput}
             value={form.code}
             onChangeText={(code) => setForm({ ...form, code })}
             placeholder="Code"

@@ -98,6 +98,7 @@ export class SyncService {
   private problem: SyncProblem | null = null;
   // Paired, but not agreed to yet
   private offered: Connection | null = null;
+  private attempt = 0;
 
   constructor(private readonly ports: SyncPorts) {
     this.now = ports.now ?? (() => new Date());
@@ -123,8 +124,14 @@ export class SyncService {
    * Throws SyncFailure.
    */
   async prepare(address: string, code: string, name: string): Promise<Offer> {
-    await this.decline();
+    const attempt = ++this.attempt;
+    await this.withdraw();
     const connection = await this.pair(address, code, name);
+    if (attempt !== this.attempt) {
+      // Declined in the meantime
+      await this.leave(connection);
+      throw new SyncFailure("FAILED");
+    }
     this.offered = connection;
     try {
       const states = await this.listStates(connection);
@@ -140,15 +147,26 @@ export class SyncService {
   async accept(): Promise<void> {
     if (!this.offered) throw new SyncFailure("FAILED");
     const connection = this.offered;
-    await this.ports.store.connect(connection);
+    // From here on it can no longer be declined
     this.offered = null;
+    try {
+      await this.ports.store.connect(connection);
+    } catch (error) {
+      await this.leave(connection);
+      throw error;
+    }
     this.failures = 0;
     this.problem = null;
     await this.syncNow();
   }
 
   /** The code is used up, but no device stays behind on the server */
-  async decline(): Promise<void> {
+  decline(): Promise<void> {
+    this.attempt++;
+    return this.withdraw();
+  }
+
+  private async withdraw(): Promise<void> {
     const connection = this.offered;
     this.offered = null;
     if (connection) await this.leave(connection);
