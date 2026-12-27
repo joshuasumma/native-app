@@ -63,7 +63,7 @@ beforeEach(async () => {
     db.exec(`INSERT INTO tasks VALUES
       ('t1', 'local', 'me', 'Jetzt', NULL, 50, 50, NULL, NULL, 'OPEN', 'OPEN',
        'OPEN', 'OPEN', NULL, '2026-12-25T10:00:00.000Z',
-       '2026-12-25T10:00:00.000Z', NULL, NULL)`),
+       '2026-12-25T10:00:00.000Z', NULL, NULL, NULL)`),
   );
 });
 

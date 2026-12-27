@@ -2,6 +2,7 @@ import { randomUUID } from "node:crypto";
 import {
   Actor,
   Change,
+  createArea,
   createSubtasks,
   createTasks,
   deleteSubtasks,
@@ -269,6 +270,36 @@ describe("migrations", () => {
     );
     expect(ids).toHaveLength(2);
     expect(ids[0].opId).toMatch(/^[0-9a-f]{32}$/);
+  });
+
+  // As version 2 wrote it
+  it("still reads a database of version 2", async () => {
+    const database = memoryDatabase();
+    await migrate(database, {
+      backup: noBackup,
+      migrations: MIGRATIONS.slice(0, 2),
+    });
+    const at = "2026-12-25T10:00:00.000Z";
+    await database.use((db) =>
+      db.exec(`INSERT INTO tasks VALUES
+        ('old', 'local', 'me', 'Alt', NULL, 50, 50, NULL, 30, 'OPEN', 'OPEN',
+         'OPEN', 'OPEN', NULL, '${at}', '${at}', NULL, NULL);
+        INSERT INTO changes (workspaceId, userId, source, action, taskId,
+          after, createdAt, opId, sent) VALUES
+          ('local', 'me', 'app', 'task.create', 'old', '{"title":"Alt"}',
+           '${at}', '0123456789abcdef0123456789abcdef', 1)`),
+    );
+    await migrate(database, { backup: async () => {} });
+    expect(await version(database)).toBe(MIGRATIONS.length);
+    const store = new SqliteStore(database, { workspaceId: "local" });
+    const task = (await store.loadTask("me", "old"))!;
+    expect(task.fields).toMatchObject({ title: "Alt", areaId: null });
+    await store.commitAreas(
+      actor,
+      createArea([], { name: "Haus", parentId: null }, () => "a"),
+    );
+    await store.commit(actor, updateTask(task, { areaId: "a" }));
+    expect((await store.loadTask("me", "old"))!.fields.areaId).toBe("a");
   });
 
   const next = [...MIGRATIONS, "CREATE TABLE added (id TEXT)"];

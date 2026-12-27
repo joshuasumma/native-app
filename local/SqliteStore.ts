@@ -1,5 +1,6 @@
 import {
   Actor,
+  AreaChange,
   Change,
   changedMeanwhile,
   ChangeResult,
@@ -7,6 +8,7 @@ import {
   DaexStore,
   DatedSubtask,
   LoadedArchivedTask,
+  LoadedArea,
   LoadedTask,
   NEW_TASK,
   notFound,
@@ -102,6 +104,14 @@ export interface TaskRecord {
   archive: { type: ArchiveType; at: Date } | null;
 }
 
+export interface AreaRecord {
+  id: string;
+  name: string;
+  parentId: string | null;
+  createdAt: Date;
+  updatedAt: Date;
+}
+
 export interface SubtaskRecord {
   id: string;
   text: string;
@@ -158,6 +168,11 @@ export class SqliteStore implements DaexStore {
       const task = await this.openTask(db, userId, taskId);
       if (!task) return null;
       const subtasks = await this.subtasksOf(db, taskId);
+      const areas = await db.all<{
+        id: string;
+        name: string;
+        parentId: string | null;
+      }>("SELECT id, name, parentId FROM areas WHERE id = ?", [task.areaId]);
       return {
         id: task.id,
         title: task.title,
@@ -175,10 +190,14 @@ export class SqliteStore implements DaexStore {
           text: s.text,
           done: s.isFinished === 1,
         })),
+        areas: areas.map(({ id, name, parentId }) => ({
+          type: parentId === null ? "organization" : "group",
+          id,
+          name,
+        })),
         // Not on the device yet
         projects: [],
         collections: [],
-        areas: [],
         objective: null,
         keyResult: null,
         schedule: [],
@@ -228,6 +247,48 @@ export class SqliteStore implements DaexStore {
         results.push(result);
       }
       return results;
+    });
+  }
+
+  async listAreas(userId: string): Promise<LoadedArea[]> {
+    const areas = await this.listAreaRecords(userId);
+    return areas.map(({ id, name, parentId }) => ({
+      ...{ id, name, parentId },
+      role: "OWNER",
+    }));
+  }
+
+  /** The same with their dates, oldest first */
+  listAreaRecords(userId: string): Promise<AreaRecord[]> {
+    return this.database.use(async (db) => {
+      const rows = await db.all<
+        Omit<AreaRecord, "createdAt" | "updatedAt"> & {
+          createdAt: string;
+          updatedAt: string;
+        }
+      >(
+        `SELECT id, name, parentId, createdAt, updatedAt FROM areas
+         WHERE workspaceId = ? AND ownerId = ? ORDER BY createdAt, rowid`,
+        [this.workspaceId, userId],
+      );
+      return rows.map((row) => ({
+        ...row,
+        createdAt: new Date(row.createdAt),
+        updatedAt: new Date(row.updatedAt),
+      }));
+    });
+  }
+
+  commitAreas(actor: Actor, changes: AreaChange[]): Promise<void> {
+    return this.database.transaction(async (db) => {
+      for (const change of changes) {
+        await this.applyToArea(db, actor, change);
+        const { action, areaId } = change;
+        await this.writeLog(db, actor, action, areaId, {
+          before: "before" in change ? change.before : null,
+          after: "after" in change ? change.after : null,
+        });
+      }
     });
   }
 
@@ -399,6 +460,11 @@ export class SqliteStore implements DaexStore {
   exportData(): Promise<{ data: DaexExport; lastSeq: number }> {
     return this.database.transaction(async (db) => {
       const where = [this.workspaceId];
+      const areas = await db.all<DaexExport["areas"][number]>(
+        `SELECT id, ownerId, name, parentId, createdAt, updatedAt FROM areas
+         WHERE workspaceId = ? ORDER BY createdAt, rowid`,
+        where,
+      );
       const tasks = await db.all<TaskRow>(
         "SELECT * FROM tasks WHERE workspaceId = ? ORDER BY createdAt, rowid",
         where,
@@ -422,8 +488,9 @@ export class SqliteStore implements DaexStore {
 
       const data: DaexExport = {
         format: "daex-export",
-        version: 2,
+        version: 3,
         exportedAt: this.now().toISOString(),
+        areas: areas.map((row) => ({ ...row })),
         tasks: tasks.map((row) => ({
           ...toFields(row),
           dueDate: row.dueDate,
@@ -474,6 +541,7 @@ export class SqliteStore implements DaexStore {
     return this.database.transaction(async (db) => {
       const [{ count }] = await db.all<{ count: number }>(
         `SELECT (SELECT count(*) FROM tasks) +
+                (SELECT count(*) FROM areas) +
                 (SELECT count(*) FROM changes) AS count`,
       );
       if (count) throw new Error("Only an empty database can be filled");
@@ -487,6 +555,11 @@ export class SqliteStore implements DaexStore {
       };
       const workspaceId = this.workspaceId;
 
+      // An area may come before the one it belongs to
+      await db.run("PRAGMA defer_foreign_keys = ON", []);
+      for (const area of data.areas) {
+        await insert("areas", { ...area, workspaceId });
+      }
       for (const task of data.tasks) {
         const { subtasks, archive, ...columns } = task;
         await insert("tasks", {
@@ -699,6 +772,43 @@ export class SqliteStore implements DaexStore {
     }
   }
 
+  private async applyToArea(
+    db: SqlConnection,
+    actor: Actor,
+    change: AreaChange,
+  ) {
+    const { areaId } = change;
+    const now = this.now().toISOString();
+    const own = [areaId, this.workspaceId, actor.userId];
+    let count: number;
+    switch (change.action) {
+      case "area.create": {
+        const { name, parentId } = change.after;
+        count = await db.run(
+          `INSERT INTO areas
+             (id, workspaceId, ownerId, name, parentId, createdAt, updatedAt)
+           VALUES (?, ?, ?, ?, ?, ?, ?)`,
+          [...own, name, parentId, now, now],
+        );
+        break;
+      }
+      case "area.update":
+        count = await db.run(
+          `UPDATE areas SET name = ?, updatedAt = ?
+           WHERE id = ? AND workspaceId = ? AND ownerId = ?`,
+          [change.after.name, now, ...own],
+        );
+        break;
+      case "area.delete":
+        // The database takes its tasks out of it
+        count = await db.run(
+          "DELETE FROM areas WHERE id = ? AND workspaceId = ? AND ownerId = ?",
+          own,
+        );
+    }
+    if (!count) throw notFound("Area");
+  }
+
   private addSubtask(
     db: SqlConnection,
     taskId: string,
@@ -736,22 +846,29 @@ export class SqliteStore implements DaexStore {
           ? { archivedTaskId }
           : null;
     const part = "subtaskId" in change && { subtaskId: change.subtaskId };
-    const json = (value: object | null) =>
-      value && JSON.stringify({ ...part, ...value });
+    const whole = (value: object | null) => value && { ...part, ...value };
+    await this.writeLog(db, actor, change.action, taskId, {
+      before: whole(before),
+      after: whole(after),
+    });
+  }
+
+  private async writeLog(
+    db: SqlConnection,
+    actor: Actor,
+    action: string,
+    id: string,
+    { before, after }: Record<"before" | "after", object | null>,
+  ): Promise<void> {
+    const json = (value: object | null) => value && JSON.stringify(value);
     await db.run(
       `INSERT INTO changes
          (workspaceId, userId, source, client, action, taskId,
           before, after, createdAt, opId)
        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ${NEW_OP_ID})`,
       [
-        this.workspaceId,
-        actor.userId,
-        actor.source,
-        actor.client,
-        change.action,
-        taskId,
-        json(before),
-        json(after),
+        ...[this.workspaceId, actor.userId, actor.source, actor.client],
+        ...[action, id, json(before), json(after)],
         this.now().toISOString(),
       ],
     );

@@ -61,6 +61,11 @@ async function fill(ask: (e: string, p?: unknown) => Promise<any>) {
     id: open.id,
     data: { subtasks: [{ text: "a" }, { text: "b", isFinished: true }] },
   });
+  const top = await ask("createArea", { name: "Verein", parentId: null });
+  const sub = await ask("createArea", { name: "Kasse", parentId: top.id });
+  await ask("createTaskAccess", {
+    ...{ id: open.id, role: "PRIVATE", groupId: sub.id },
+  });
   const done = await ask("createTask", { noteData: { title: "fertig" } });
   await ask("finishTask", { id: done.id });
   const gone = await ask("createTask", { noteData: { title: "weg" } });
@@ -78,6 +83,11 @@ describe("export and import", () => {
     const read = parseExport(JSON.stringify(data));
     expect(read).toEqual(data);
     expect(data.tasks).toHaveLength(3);
+    expect(data.areas.map(({ name }) => name)).toEqual(["Verein", "Kasse"]);
+    expect(data.tasks[0].areaId).toBe(data.areas[1].id);
+    // Whatever their order
+    const reversed = { ...read, areas: [...read.areas].reverse() };
+    await (await emptyStore()).importData(reversed);
     expect(data.settings).toEqual({ timeZone: "Europe/Berlin" });
 
     const other = await emptyStore();

@@ -1,6 +1,12 @@
 /// <reference types="node" />
 import { randomUUID } from "node:crypto";
-import { createTasks, finishTask, parseExport, updateTask } from "daex-core";
+import {
+  createTasks,
+  finishTask,
+  parseExport,
+  SYNC_VERSION,
+  updateTask,
+} from "daex-core";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { BackupService } from "./BackupService";
 import { LOCAL_USER_ID, LocalGateway } from "./LocalGateway";
@@ -137,6 +143,29 @@ describe("SyncService", () => {
     expect(adopted).toEqual([[id]]);
   });
 
+  // Until the server takes areas (requirements/bereiche-app.md, step 3)
+  it("keeps the areas here, and the tasks in them", async () => {
+    const { ask, create, connect, sync } = await newPhone();
+    const { id: areaId } = await ask("createArea", {
+      ...{ name: "Haus", parentId: null },
+    });
+    const id = await create("A");
+    await ask("createTaskAccess", {
+      ...{ id, role: "PRIVATE", organizationId: areaId },
+    });
+    await connect();
+    expect(await sync.status()).toMatchObject({ waiting: 0, rejected: 0 });
+    expect(JSON.stringify(server.requests)).not.toContain("Haus");
+    server.change(updateTask(open(server, id), { title: "B" }));
+    server.change(createTasks([{ title: "C", areaId: "unknown" }], () => "s1"));
+    await sync.syncNow();
+    const tasks = await ask("getTasks");
+    const areaOf = (title: string) =>
+      tasks.find((t: any) => t.title === title).NoteAccess[0]?.organizationId;
+    expect(areaOf("B")).toBe(areaId);
+    expect(areaOf("C")).toBeUndefined();
+  });
+
   it("carries nothing out twice when the answer is lost", async () => {
     const { create, connect, sync } = await newPhone();
     await connect();
@@ -238,7 +267,7 @@ describe("SyncService", () => {
     const { token } = (await syncStore.nextBatch())!;
     await sync.disconnect();
     const answer = {
-      version: 1 as const,
+      version: SYNC_VERSION as typeof SYNC_VERSION,
       results: [],
       states: [],
       more: false,

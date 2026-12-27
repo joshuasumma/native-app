@@ -2,10 +2,14 @@ import {
   Actor,
   Change,
   CoreError,
+  AreaChange,
+  createArea,
   createSubtasks,
   createTasks,
+  deleteArea,
   deleteSubtasks,
   deleteTask,
+  findArea,
   finishTask,
   invalid,
   isProtocolEvent,
@@ -14,13 +18,19 @@ import {
   notFound,
   PROTOCOL,
   ProtocolEvent,
+  renameArea,
   RequestOf,
   restoreTask,
   TaskFields,
   updateSubtask,
   updateTask,
 } from "daex-core";
-import { SqliteStore, SubtaskRecord, TaskRecord } from "./SqliteStore";
+import {
+  AreaRecord,
+  SqliteStore,
+  SubtaskRecord,
+  TaskRecord,
+} from "./SqliteStore";
 
 /**
  * Answers the interface's messages on the device, as the server does over the
@@ -63,7 +73,7 @@ export interface GatewayOptions {
 
 /** The server's shape of a task; its effort is in seconds */
 const toTask = ({ id, ownerId, fields, createdAt, updatedAt }: TaskRecord) => {
-  const { timeEffortMinutes, dueDate, ...rest } = fields;
+  const { timeEffortMinutes, dueDate, areaId: _, ...rest } = fields;
   return {
     ...rest,
     id,
@@ -77,9 +87,43 @@ const toTask = ({ id, ownerId, fields, createdAt, updatedAt }: TaskRecord) => {
   };
 };
 
-const toListedTask = (record: TaskRecord) => ({
+/**
+ * The server's way to say that a task belongs to an area: at the top an
+ * organization, below a group.
+ */
+const toAccess = (
+  { id, fields, updatedAt }: TaskRecord,
+  areas: AreaRecord[],
+) => {
+  const byId = (areaId: string | null) => areas.find((a) => a.id === areaId);
+  const area = byId(fields.areaId);
+  if (!area) return null;
+  let top = area;
+  while (top.parentId !== null) top = byId(top.parentId)!;
+  const organization = { id: top.id, name: top.name };
+  const isTop = top === area;
+  return {
+    id: `area:${id}`,
+    noteId: id,
+    accessRole: "PRIVATE" as const,
+    createdAt: updatedAt.toISOString(),
+    userId: null,
+    groupId: isTop ? null : area.id,
+    organizationId: isTop ? area.id : null,
+    group: isTop ? null : { id: area.id, name: area.name, organization },
+    organization: isTop ? organization : null,
+  };
+};
+
+const toArea = ({ createdAt, updatedAt, ...area }: AreaRecord) => ({
+  ...area,
+  createdAt: createdAt.toISOString(),
+  updatedAt: updatedAt.toISOString(),
+});
+
+const toListedTask = (record: TaskRecord, areas: AreaRecord[]) => ({
   ...toTask(record),
-  NoteAccess: [],
+  NoteAccess: [toAccess(record, areas)].filter((access) => access !== null),
   NoteScheduling: [],
 });
 
@@ -130,17 +174,23 @@ const toFields = ({
   }),
 });
 
-const withoutSharing = (
+/** The area to put a new task in. Everything else the options can say is sharing */
+const areaIn = (
   options: RequestOf<"createTask">["accessOptions"],
   ...places: (string | undefined)[]
-) => {
-  const shared =
+): string | null => {
+  const accessors = [
+    ...(options?.accessForGroups ?? []),
+    ...(options?.accessForOrganization ? [options.accessForOrganization] : []),
+  ];
+  const isShared =
     options?.accessForUsers?.length ||
-    options?.accessForGroups?.length ||
-    options?.accessForOrganization;
-  if (shared || places.some(Boolean)) {
+    accessors.length > 1 ||
+    accessors.some(({ accessorRole }) => accessorRole !== "PRIVATE");
+  if (isShared || places.some(Boolean)) {
     throw new Unavailable("Sharing and lists are not available locally yet");
   }
+  return accessors[0]?.accessorId ?? null;
 };
 
 class Unavailable extends Error {}
@@ -196,11 +246,14 @@ export class LocalGateway {
   }
 
   private readonly handlers: Handlers = {
-    getTasks: async () =>
-      (await this.store.listTasks(LOCAL_USER_ID)).map(toListedTask),
+    getTasks: async () => {
+      const areas = await this.areas();
+      const tasks = await this.store.listTasks(LOCAL_USER_ID);
+      return tasks.map((task) => toListedTask(task, areas));
+    },
 
     getTask: async ({ id }) => ({
-      ...toListedTask(await this.open(id)),
+      ...(await this.listed(id)),
       subtasks: (await this.store.listSubtasks(id)).map((subtask) =>
         toSubtask(id, subtask),
       ),
@@ -214,28 +267,28 @@ export class LocalGateway {
     },
 
     createTask: async ({ noteData, accessOptions }) => {
-      withoutSharing(accessOptions);
+      const areaId = await this.checked(areaIn(accessOptions));
       const [id] = await this.create([
-        { title: "", ...toFields(noteData ?? {}) },
+        { title: "", ...toFields(noteData ?? {}), areaId },
       ]);
-      return toListedTask(await this.open(id));
+      return this.listed(id);
     },
 
     createTasks: async (request) => {
       const { notesData, accessOptions, collectionId, projectId } = request;
-      withoutSharing(accessOptions, collectionId, projectId);
+      const areaId = await this.checked(
+        areaIn(accessOptions, collectionId, projectId),
+      );
       const ids = await this.create(
-        notesData.map((data) => ({ title: "", ...toFields(data) })),
+        notesData.map((data) => ({ title: "", ...toFields(data), areaId })),
       );
-      return Promise.all(
-        ids.map(async (id) => toListedTask(await this.open(id))),
-      );
+      return Promise.all(ids.map((id) => this.listed(id)));
     },
 
     updateTask: async ({ id, data }) => {
       const { id: _, ...input } = data;
       await this.commit(updateTask(await this.load(id), toFields(input)));
-      return toListedTask(await this.open(id));
+      return this.listed(id);
     },
 
     finishTask: async ({ id }) => this.archive(id, finishTask),
@@ -247,7 +300,7 @@ export class LocalGateway {
       if (!archived) throw notFound("Archived task");
       await this.commit(restoreTask(archived));
       return {
-        ...toListedTask(await this.open(id)),
+        ...(await this.listed(id)),
         originalNoteId: id,
       };
     },
@@ -302,7 +355,72 @@ export class LocalGateway {
       await this.commit(deleteSubtasks(await this.load(id), data.ids));
       return { ids: data.ids };
     },
+
+    getAreas: async () => (await this.areas()).map(toArea),
+
+    createArea: async (request) => {
+      const areas = await this.store.listAreas(LOCAL_USER_ID);
+      const [{ areaId }] = await this.commitAreas(
+        createArea(areas, request, this.newId),
+      );
+      return this.area(areaId);
+    },
+
+    updateArea: async ({ id, name }) => {
+      const areas = await this.store.listAreas(LOCAL_USER_ID);
+      await this.commitAreas(renameArea(areas, id, name));
+      return this.area(id);
+    },
+
+    deleteArea: async ({ id }) => {
+      const areas = await this.store.listAreas(LOCAL_USER_ID);
+      const changes = await this.commitAreas(deleteArea(areas, id));
+      return { ids: changes.map(({ areaId }) => areaId) };
+    },
+
+    createTaskAccess: (request) => this.putInArea(request),
+
+    // One area per task, so the new one takes the place of the old
+    replaceTaskAccess: (request) => this.putInArea(request),
+
+    deleteTaskAccess: async ({ id, accessId }) => {
+      await this.commit(updateTask(await this.load(id), { areaId: null }));
+      return accessId;
+    },
   };
+
+  private areas() {
+    return this.store.listAreaRecords(LOCAL_USER_ID);
+  }
+
+  private async area(id: string) {
+    return toArea((await this.areas()).find((area) => area.id === id)!);
+  }
+
+  /** The id, if there is such an area */
+  private async checked(areaId: string | null) {
+    if (areaId === null) return null;
+    return findArea(await this.store.listAreas(LOCAL_USER_ID), areaId).id;
+  }
+
+  private async commitAreas(changes: AreaChange[]) {
+    await this.store.commitAreas(this.actor, changes);
+    if (changes.length) this.onCommit();
+    return changes;
+  }
+
+  private async putInArea(
+    request: RequestOf<"createTaskAccess">,
+  ): Promise<unknown> {
+    const { id, role, userId, groupId, organizationId } = request;
+    const areaId = groupId ?? organizationId;
+    if (userId || role !== "PRIVATE" || !areaId) {
+      throw new Unavailable("Sharing is not available locally yet");
+    }
+    const fields = { areaId: await this.checked(areaId) };
+    await this.commit(updateTask(await this.load(id), fields));
+    return toAccess(await this.open(id), await this.areas());
+  }
 
   private async load(id: string): Promise<LoadedTask> {
     const task = await this.store.loadTask(LOCAL_USER_ID, id);
@@ -315,6 +433,10 @@ export class LocalGateway {
     const record = await this.store.findTask(LOCAL_USER_ID, id);
     if (!record || record.archive) throw notFound("Task");
     return record;
+  }
+
+  private async listed(id: string) {
+    return toListedTask(await this.open(id), await this.areas());
   }
 
   private async commit(changes: Change[]) {

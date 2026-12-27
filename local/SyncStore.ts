@@ -251,7 +251,7 @@ export class SyncStore {
       const lastAt = await this.get(db, "sync.lastAt");
       const [counts] = await db.all<{ waiting: number; rejected: number }>(
         `SELECT (SELECT count(*) FROM changes
-                 WHERE workspaceId = ?1 AND sent = 0) AS waiting,
+                 WHERE workspaceId = ?1 AND ${TO_SEND}) AS waiting,
                 (SELECT count(*) FROM changes
                  WHERE workspaceId = ?1 AND rejected IS NOT NULL) AS rejected`,
         [this.options.workspaceId],
@@ -273,7 +273,8 @@ export class SyncStore {
       if (!token || !account) return null;
 
       const rows = await db.all<LogRow>(
-        `SELECT * FROM changes WHERE workspaceId = ? AND sent = 0
+        `SELECT * FROM changes
+         WHERE workspaceId = ? AND ${TO_SEND}
          ORDER BY seq LIMIT ?`,
         [this.options.workspaceId, SYNC_PAGE + 1],
       );
@@ -492,7 +493,13 @@ export class SyncStore {
       if (current) await db.run("DELETE FROM tasks WHERE id = ?", [id]);
       return current !== null;
     }
-    const { names, values } = columnsOf(task.fields);
+    // An area we don't know: the task without it, rather than none at all
+    const { areaId } = task.fields;
+    const [area] = await db.all("SELECT 1 FROM areas WHERE id = ?", [areaId]);
+    const { names, values } = columnsOf({
+      ...task.fields,
+      areaId: area ? areaId : null,
+    });
     const row = {
       ...Object.fromEntries(names.map((name, i) => [name, values[i]])),
       ...{ id, workspaceId: this.options.workspaceId },
@@ -599,6 +606,9 @@ export class SyncStore {
         ));
   }
 }
+
+// Areas wait until the server takes them (requirements/bereiche-app.md)
+const TO_SEND = "sent = 0 AND action NOT LIKE 'area.%'";
 
 function refusalOf(operation: unknown): Rejected | null {
   try {

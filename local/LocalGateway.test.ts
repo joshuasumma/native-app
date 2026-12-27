@@ -89,6 +89,40 @@ describe("LocalGateway", () => {
       originalNoteId: task.id,
       title: "Eins",
     });
+
+    const club = await ask("createArea", { name: " Verein ", parentId: null });
+    expect(club).toMatchObject({ name: "Verein", parentId: null });
+    const board = await ask("createArea", {
+      name: "Vorstand",
+      parentId: club.id,
+    });
+    await ask("updateArea", { id: club.id, name: "Club" });
+    expect(await ask("getAreas")).toMatchObject([
+      { id: club.id, name: "Club" },
+      { id: board.id, parentId: club.id },
+    ]);
+    const role = "PRIVATE";
+    const access = await ask("createTaskAccess", {
+      ...{ id: task.id, role, organizationId: club.id },
+    });
+    expect(access).toMatchObject({ noteId: task.id, organizationId: club.id });
+    expect(
+      await ask("replaceTaskAccess", {
+        ...{ id: task.id, role, groupId: board.id, deleteAccessId: access.id },
+      }),
+    ).toMatchObject({ groupId: board.id, organizationId: null });
+    const accessOf = async () =>
+      (await ask("getTask", { id: task.id })).NoteAccess;
+    expect(await accessOf()).toMatchObject([
+      { group: { name: "Vorstand", organization: { name: "Club" } } },
+    ]);
+    expect(
+      await ask("deleteTaskAccess", { id: task.id, accessId: access.id }),
+    ).toBe(access.id);
+    expect(await accessOf()).toEqual([]);
+    expect(await ask("deleteArea", { id: club.id })).toEqual({
+      ids: [board.id, club.id],
+    });
     expect([...covered].sort()).toEqual(Object.keys(PROTOCOL).sort());
   });
 
@@ -147,6 +181,46 @@ describe("LocalGateway", () => {
       });
     }
     expect(await ask("getTasks")).toEqual([]);
+  });
+
+  it("puts new tasks into an area, and takes them out with it", async () => {
+    const { ask, gateway } = await setup();
+    const { id } = await ask("createArea", { name: "Haus", parentId: null });
+    const accessOptions = {
+      accessForOrganization: { accessorId: id, accessorRole: "PRIVATE" },
+    };
+    const one = await ask("createTask", { accessOptions });
+    const [two] = await ask("createTasks", {
+      notesData: [{ title: "Zwei" }],
+      accessOptions,
+    });
+    for (const task of [one, two]) {
+      expect(task.NoteAccess).toMatchObject([
+        { accessRole: "PRIVATE", organizationId: id, userId: null },
+      ]);
+    }
+    await ask("deleteArea", { id });
+    const tasks = await ask("getTasks");
+    expect(tasks.map((task: any) => task.NoteAccess)).toEqual([[], []]);
+    // It is gone
+    expect(await gateway.handle("createTask", { accessOptions })).toMatchObject(
+      { code: "NOT_FOUND" },
+    );
+    expect(await ask("getTasks")).toHaveLength(2);
+  });
+
+  it("shares no task", async () => {
+    const { ask, gateway } = await setup();
+    const { id } = await ask("createTask", {});
+    for (const access of [
+      { role: "EDITOR", organizationId: "o" },
+      { role: "PRIVATE", userId: "u" },
+      { role: "PRIVATE" },
+    ]) {
+      expect(
+        await gateway.handle("createTaskAccess", { id, ...access }),
+      ).toMatchObject({ code: "UNAVAILABLE" });
+    }
   });
 
   it("says when there is no such task", async () => {

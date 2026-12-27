@@ -75,6 +75,22 @@ export const MIGRATIONS: readonly string[] = [
   CREATE UNIQUE INDEX changes_op ON changes (opId);
   CREATE INDEX changes_queue ON changes (workspaceId, seq) WHERE sent = 0;
   `,
+  `
+  -- In the log an area's entries (area.*) have its id in taskId
+  CREATE TABLE areas (
+    id TEXT PRIMARY KEY,
+    workspaceId TEXT NOT NULL,
+    ownerId TEXT NOT NULL,
+    name TEXT NOT NULL,
+    parentId TEXT REFERENCES areas (id) ON DELETE CASCADE,
+    createdAt TEXT NOT NULL,
+    updatedAt TEXT NOT NULL
+  );
+  CREATE INDEX areas_parent ON areas (parentId);
+  ALTER TABLE tasks ADD COLUMN areaId TEXT
+    REFERENCES areas (id) ON DELETE SET NULL;
+  CREATE INDEX tasks_area ON tasks (areaId);
+  `,
 ];
 
 export interface MigrateOptions {
