@@ -32,6 +32,8 @@ const PROBLEMS: Record<ConnectProblem, string> = {
 const REASONS: Record<string, string> = {
   GONE: "Auf dem Server endgültig gelöscht",
   FORBIDDEN: "Gehört dort zu einem anderen Konto",
+  CONFLICT:
+    "Mit anderen geteilt oder dort gerade geändert. Den Bereich einer geteilten Aufgabe änderst du im Browser",
   INVALID: "Vom Server nicht angenommen",
 };
 const AREA_REASONS: Record<string, string> = {
