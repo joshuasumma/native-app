@@ -1,5 +1,7 @@
 import {
+  applyAreas,
   applyState,
+  AreaState,
   CoreError,
   isGone,
   parseOperation,
@@ -44,7 +46,7 @@ export interface Batch {
   token: string;
   cursor: string | null;
   // As JSON values, in order
-  operations: { opId: string; taskId: string }[];
+  operations: { opId: string; taskId?: string; areaId?: string }[];
   // More are waiting than fit into one request
   more: boolean;
 }
@@ -57,13 +59,30 @@ export interface Preview {
   toDevice: number;
   // Here, but deleted for good there
   toDelete: number;
+  // The same for areas
+  areas: { toServer: number; toDevice: number; toDelete: number };
   // The tasks were connected to another account before
   isOther: boolean;
+}
+
+/** What an account has, gone tasks too */
+export interface Contents {
+  tasks: { id: string; isGone: boolean }[];
+  areaIds: string[];
+}
+
+/** What looks different now */
+export interface Adopted {
+  taskIds: string[];
+  // Any of them, or that one came or went
+  areas: boolean;
 }
 
 /** What the user did here and the server did not carry out */
 export interface RejectedChange {
   opId: string;
+  isArea: boolean;
+  // Or the name of the area
   title: string | null;
   reason: string;
   // What was written and is not on the server
@@ -100,6 +119,14 @@ function toMessage({ opId, taskId, action, createdAt, before, after }: LogRow) {
   });
   const [had, wanted] = parts;
   const subtaskId = had.subtaskId ?? wanted.subtaskId;
+  if (action.startsWith("area.")) {
+    return {
+      // Kept in the same column
+      ...{ opId, areaId: taskId, action, at: createdAt },
+      ...(action === "area.update" && { before: had.rest }),
+      ...(action !== "area.delete" && { after: wanted.rest }),
+    };
+  }
   return {
     ...{ opId, taskId, action, at: createdAt },
     ...(subtaskId && { subtaskId }),
@@ -143,10 +170,9 @@ export class SyncStore {
     });
   }
 
-  /** `states`: every task there, gone ones too */
   preview(
     { server, accountId }: Account,
-    states: { id: string; isGone: boolean }[],
+    { tasks: states, areaIds }: Contents,
   ): Promise<Preview> {
     return this.database.use(async (db) => {
       const known = await this.account(db);
@@ -158,17 +184,37 @@ export class SyncStore {
       );
       const here = new Set(rows.map(({ id }) => id));
       const there = states.filter((state) => !state.isGone);
+      const areas = await db.all<{ id: string; isNew: number }>(
+        `SELECT id, EXISTS (
+           SELECT 1 FROM changes
+           WHERE taskId = areas.id AND action = 'area.create' AND sent = 0
+         ) AS isNew
+         FROM areas WHERE workspaceId = ?`,
+        [this.options.workspaceId],
+      );
       if (isOther) {
         return {
           ...{ toServer: here.size, toDevice: there.length },
           ...{ toDelete: 0, isOther },
+          areas: {
+            ...{ toServer: areas.length, toDevice: areaIds.length },
+            toDelete: 0,
+          },
         };
       }
+      const onlyHere = areas.filter(({ id }) => !areaIds.includes(id));
+      const newHere = onlyHere.filter(({ isNew }) => isNew);
       const knownThere = new Set(states.map(({ id }) => id));
       return {
         toServer: [...here].filter((id) => !knownThere.has(id)).length,
         toDevice: there.filter(({ id }) => !here.has(id)).length,
         toDelete: states.filter((s) => s.isGone && here.has(s.id)).length,
+        areas: {
+          toServer: newHere.length,
+          toDevice: areaIds.filter((id) => !areas.some((a) => a.id === id))
+            .length,
+          toDelete: onlyHere.length - newHere.length,
+        },
         isOther,
       };
     });
@@ -188,9 +234,11 @@ export class SyncStore {
         const { reason } = JSON.parse(row.rejected!) as Rejected;
         const after = JSON.parse(row.after ?? "{}");
         const texts = [after.title, after.description, after.text];
+        const isArea = row.action.startsWith("area.");
+        const { name } = { ...JSON.parse(row.before ?? "{}"), ...after };
         return {
-          opId: row.opId,
-          title: row.title,
+          ...{ opId: row.opId, isArea },
+          title: isArea ? (name ?? null) : row.title,
           reason,
           text: texts.filter(Boolean).join("\n") || null,
           isOnlyHere:
@@ -220,7 +268,8 @@ export class SyncStore {
       await db.run(
         `UPDATE changes SET before = NULL, after = NULL
          WHERE workspaceId = ? AND sent = 1 AND rejected IS NULL
-           AND taskId NOT IN (SELECT id FROM tasks)`,
+           AND taskId NOT IN (SELECT id FROM tasks)
+           AND taskId NOT IN (SELECT id FROM areas)`,
         [workspaceId],
       );
     });
@@ -235,9 +284,12 @@ export class SyncStore {
     });
   }
 
-  /** The tasks stay */
+  /** The tasks and areas stay. Whom these are shared with is out of sight */
   disconnect(): Promise<void> {
     return this.database.transaction(async (db) => {
+      await db.run("UPDATE areas SET isShared = 0 WHERE workspaceId = ?", [
+        this.options.workspaceId,
+      ]);
       await this.set(db, "sync.token", null);
       await this.set(db, "sync.cursor", null);
     });
@@ -251,7 +303,7 @@ export class SyncStore {
       const lastAt = await this.get(db, "sync.lastAt");
       const [counts] = await db.all<{ waiting: number; rejected: number }>(
         `SELECT (SELECT count(*) FROM changes
-                 WHERE workspaceId = ?1 AND ${TO_SEND}) AS waiting,
+                 WHERE workspaceId = ?1 AND sent = 0) AS waiting,
                 (SELECT count(*) FROM changes
                  WHERE workspaceId = ?1 AND rejected IS NOT NULL) AS rejected`,
         [this.options.workspaceId],
@@ -274,7 +326,7 @@ export class SyncStore {
 
       const rows = await db.all<LogRow>(
         `SELECT * FROM changes
-         WHERE workspaceId = ? AND ${TO_SEND}
+         WHERE workspaceId = ? AND sent = 0
          ORDER BY seq LIMIT ?`,
         [this.options.workspaceId, SYNC_PAGE + 1],
       );
@@ -304,9 +356,9 @@ export class SyncStore {
 
   /**
    * Takes over an answer, all or nothing. What was done here since the request
-   * stays on top. Returns the ids of the tasks that look different now.
+   * stays on top.
    */
-  adopt(token: string, answer: SyncAnswer): Promise<string[]> {
+  adopt(token: string, answer: SyncAnswer): Promise<Adopted> {
     return this.database.transaction(async (db) => {
       if ((await this.get(db, "sync.token")) !== token) {
         throw new NotConnected("Not connected to this server any more");
@@ -320,7 +372,9 @@ export class SyncStore {
         await this.markSent(db, opId, rejected);
       }
 
-      const changed: string[] = [];
+      // First, the tasks belong into them
+      const areas = await this.putAreas(db, answer.areas);
+      const taskIds: string[] = [];
       for (const state of answer.states) {
         const { id } = state;
         if (isGone(state)) {
@@ -333,7 +387,7 @@ export class SyncStore {
         }
         const pending = await this.pendingOf(db, id);
         if (await this.put(db, id, applyState(state, pending))) {
-          changed.push(id);
+          taskIds.push(id);
         }
       }
       await this.forgetGone(
@@ -341,10 +395,10 @@ export class SyncStore {
         answer.states.map(({ id }) => id),
       );
       const now = this.now().toISOString();
-      if (changed.length) await this.set(db, ADOPTED_AT, now);
+      if (taskIds.length || areas) await this.set(db, ADOPTED_AT, now);
       await this.set(db, "sync.cursor", answer.cursor);
       await this.set(db, "sync.lastAt", now);
-      return changed;
+      return { taskIds, areas };
     });
   }
 
@@ -370,14 +424,16 @@ export class SyncStore {
     return row?.taskId;
   }
 
+  /** Of a task or an area; without the id those of all areas */
   private async pendingOf(
     db: SqlConnection,
-    taskId: string,
+    id?: string,
   ): Promise<SyncOperation[]> {
     const rows = await db.all<LogRow>(
       `SELECT * FROM changes
-       WHERE taskId = ? AND workspaceId = ? AND sent = 0 ORDER BY seq`,
-      [taskId, this.options.workspaceId],
+       WHERE ${id === undefined ? "action LIKE 'area.%'" : "taskId = ?"}
+         AND workspaceId = ? AND sent = 0 ORDER BY seq`,
+      [...(id === undefined ? [] : [id]), this.options.workspaceId],
     );
     return rows
       .map(toMessage)
@@ -435,7 +491,7 @@ export class SyncStore {
 
   private async log(
     db: SqlConnection,
-    taskId: string,
+    id: string,
     action: SyncOperation["action"],
     at: Date,
     after: object,
@@ -446,10 +502,97 @@ export class SyncStore {
          (workspaceId, userId, source, action, taskId, after, createdAt, opId)
        VALUES (?, ?, 'sync', ?, ?, ?, ?, lower(hex(randomblob(16))))`,
       [
-        ...[workspaceId, userId, action, taskId],
+        ...[workspaceId, userId, action, id],
         ...[JSON.stringify(after), at.toISOString()],
       ],
     );
+  }
+
+  // ---- The areas ----
+
+  /**
+   * All there are on the server, and what is still to be sent. Tells whether
+   * anything looks different. The database takes the tasks out of those that
+   * are gone; on the server they are out as well.
+   */
+  private async putAreas(
+    db: SqlConnection,
+    there: AreaState[],
+  ): Promise<boolean> {
+    const { workspaceId, userId } = this.options;
+    const wanted = applyAreas(there, await this.pendingOf(db));
+    const rows = await db.all<
+      Omit<AreaState, "isShared"> & { isShared: number }
+    >("SELECT id, name, parentId, isShared FROM areas WHERE workspaceId = ?", [
+      workspaceId,
+    ]);
+    const here = new Map(rows.map((row) => [row.id, row]));
+    const changed = wanted.filter((area) => {
+      const row = here.get(area.id);
+      here.delete(area.id);
+      return !(
+        row &&
+        row.name === area.name &&
+        row.parentId === area.parentId &&
+        (row.isShared === 1) === area.isShared
+      );
+    });
+    if (!changed.length && !here.size) return false;
+
+    // One may come before what it belongs to
+    await db.run("PRAGMA defer_foreign_keys = ON", []);
+    const now = this.now().toISOString();
+    for (const { id, name, parentId, isShared } of changed) {
+      await db.run(
+        `INSERT INTO areas (id, workspaceId, ownerId, name, parentId, isShared,
+                            createdAt, updatedAt)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+         ON CONFLICT (id) DO UPDATE SET
+           name = excluded.name, parentId = excluded.parentId,
+           isShared = excluded.isShared, updatedAt = excluded.updatedAt`,
+        [
+          ...[id, workspaceId, userId, name, parentId],
+          ...[Number(isShared), now, now],
+        ],
+      );
+    }
+    // Afterwards: what was below them may be somewhere else by now
+    for (const id of here.keys()) {
+      await db.run("DELETE FROM areas WHERE id = ?", [id]);
+    }
+    return true;
+  }
+
+  /** Under a new id each, to be sent as new ones; those above come first */
+  private async copyAreas(db: SqlConnection) {
+    const { workspaceId, newId } = this.options;
+    await db.run("PRAGMA defer_foreign_keys = ON", []);
+    const copyBelow = async (parentId: string | null) => {
+      const areas = await db.all<{
+        id: string;
+        name: string;
+        createdAt: string;
+      }>(
+        `SELECT id, name, createdAt FROM areas
+         WHERE workspaceId = ? AND parentId IS ? ORDER BY createdAt, rowid`,
+        [workspaceId, parentId],
+      );
+      for (const { id: old, name, createdAt } of areas) {
+        const id = newId();
+        await db.run("UPDATE areas SET id = ?, isShared = 0 WHERE id = ?", [
+          ...[id, old],
+        ]);
+        await db.run("UPDATE areas SET parentId = ? WHERE parentId = ?", [
+          ...[id, old],
+        ]);
+        await db.run("UPDATE tasks SET areaId = ? WHERE areaId = ?", [id, old]);
+        await this.log(db, id, "area.create", new Date(createdAt), {
+          ...{ name, parentId },
+        });
+        await copyBelow(id);
+      }
+    };
+    await copyBelow(null);
   }
 
   // ---- The tasks ----
@@ -547,13 +690,14 @@ export class SyncStore {
     );
   }
 
-  /** Every task under a new id, to be sent as a new one */
+  /** Every area and task under a new id, to be sent as a new one */
   private async copyAll(db: SqlConnection) {
     const { workspaceId, newId } = this.options;
     await db.run(
       "UPDATE changes SET sent = 1, rejected = NULL WHERE workspaceId = ?",
       [workspaceId],
     );
+    await this.copyAreas(db);
     const tasks = await db.all<{ id: string }>(
       "SELECT id FROM tasks WHERE workspaceId = ? ORDER BY createdAt, rowid",
       [workspaceId],
@@ -606,9 +750,6 @@ export class SyncStore {
         ));
   }
 }
-
-// Areas wait until the server takes them (requirements/bereiche-app.md)
-const TO_SEND = "sent = 0 AND action NOT LIKE 'area.%'";
 
 function refusalOf(operation: unknown): Rejected | null {
   try {

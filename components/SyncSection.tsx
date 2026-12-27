@@ -34,10 +34,25 @@ const REASONS: Record<string, string> = {
   FORBIDDEN: "Gehört dort zu einem anderen Konto",
   INVALID: "Vom Server nicht angenommen",
 };
+const AREA_REASONS: Record<string, string> = {
+  GONE: "Auf dem Server gelöscht, oder der Bereich darüber",
+  FORBIDDEN:
+    "Dort sind auch andere dabei. Ändern kannst du den Bereich im Browser",
+  CONFLICT:
+    "Darin sind Ziele oder eine Verbindung zu einer anderen App. Löschen kannst du ihn im Browser",
+  INVALID: "Vom Server nicht angenommen",
+};
 
 const count = (n: number, one: string, many: string) =>
   `${n} ${n === 1 ? one : many}`;
 const tasks = (n: number) => count(n, "Aufgabe", "Aufgaben");
+/** "2 Aufgaben und 1 Bereich", and whether that is more than one */
+const contents = (nTasks: number, nAreas: number) => ({
+  text: nAreas
+    ? `${tasks(nTasks)} und ${count(nAreas, "Bereich", "Bereiche")}`
+    : tasks(nTasks),
+  isOne: nTasks === 1 && !nAreas,
+});
 
 const problemOf = (error: unknown) =>
   error instanceof SyncFailure
@@ -135,6 +150,9 @@ export function SyncSection({
       ],
     );
 
+  const toServer = offer && contents(offer.toServer, offer.areas.toServer);
+  const toDevice = offer && contents(offer.toDevice, offer.areas.toDevice);
+
   return (
     <>
       <Text style={styles.title}>Sync</Text>
@@ -173,19 +191,27 @@ export function SyncSection({
           <Text style={styles.text}>
             {`${offer.server.replace("https://", "")}, Konto ${offer.email}\n\n`}
             {offer.isOther
-              ? `Dieses Handy war mit einem anderen Konto verbunden. ${tasks(offer.toServer)} von hier ${
-                  offer.toServer === 1 ? "wird" : "werden"
+              ? `Dieses Handy war mit einem anderen Konto verbunden. ${toServer!.text} von hier ${
+                  toServer!.isOne ? "wird" : "werden"
                 } in dieses Konto kopiert. Gehst du später zum alten Konto zurück, sind sie dort doppelt.`
-              : `${tasks(offer.toServer)} nur auf diesem Gerät: ${
-                  offer.toServer === 1 ? "kommt" : "kommen"
+              : `${toServer!.text} nur auf diesem Gerät: ${
+                  toServer!.isOne ? "kommt" : "kommen"
                 } auf den Server.`}
-            {`\n${tasks(offer.toDevice)} nur auf dem Server: ${
-              offer.toDevice === 1 ? "kommt" : "kommen"
+            {`\n${toDevice!.text} nur auf dem Server: ${
+              toDevice!.isOne ? "kommt" : "kommen"
             } auf dieses Gerät.`}
             {offer.toDelete
               ? `\n${tasks(offer.toDelete)} auf dem Server endgültig gelöscht: ${
                   offer.toDelete === 1 ? "verschwindet" : "verschwinden"
                 } auch hier.`
+              : ""}
+            {offer.areas.toDelete
+              ? `\n${count(offer.areas.toDelete, "Bereich", "Bereiche")} auf dem Server gelöscht: ${
+                  offer.areas.toDelete === 1 ? "verschwindet" : "verschwinden"
+                } auch hier, die Aufgaben darin bleiben.`
+              : ""}
+            {offer.areas.toServer && offer.areas.toDevice
+              ? "\nGleichnamige Bereiche werden nicht zusammengelegt."
               : ""}
             {
               "\n\nErledigte und gelöschte Aufgaben zählen mit. Hat sich seit der letzten Sicherung etwas geändert, fragt die App zuerst nach einem Ordner für eine neue.\n\nWer den Server oder seine Datenbank betreibt, kann die Aufgaben dort lesen."
@@ -255,9 +281,11 @@ export function SyncSection({
             Das hat der Server nicht übernommen. Texte daraus kannst du gedrückt
             halten und kopieren:
           </Text>
-          {rejected.map(({ opId, title, reason, text, isOnlyHere }) => (
+          {rejected.map(({ opId, isArea, title, reason, text, isOnlyHere }) => (
             <Text key={opId} selectable style={styles.text}>
-              {`• ${title || "Gelöschte Aufgabe"}: ${REASONS[reason] ?? REASONS.INVALID}`}
+              {isArea
+                ? `• Bereich ${title}: ${AREA_REASONS[reason] ?? AREA_REASONS.INVALID}`
+                : `• ${title || "Gelöschte Aufgabe"}: ${REASONS[reason] ?? REASONS.INVALID}`}
               {isOnlyHere ? ". Sie bleibt nur auf diesem Gerät." : ""}
               {text && !isOnlyHere ? `\n${text}` : ""}
             </Text>

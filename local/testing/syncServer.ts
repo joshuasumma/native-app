@@ -1,12 +1,17 @@
 import {
+  AreaChange,
   Change,
   changeSubtasks,
   ChangeTimes,
   correctClock,
+  hasToStartOver,
+  isAreaOperation,
+  mergeAreaOperation,
   mergeOperation,
   NEW_TASK,
   parseOperation,
   parseSyncRequest,
+  ServerArea,
   SYNC_VERSION,
   SyncResult,
   TaskFields,
@@ -20,6 +25,7 @@ import { Fetch, OpenSignal } from "../SyncService";
  */
 export class TestServer {
   readonly tasks = new Map<string, TaskState | "gone">();
+  areas: ServerArea[] = [];
   // Tasks of somebody else on this server
   readonly foreign = new Set<string>();
   readonly requests: { url: string; token?: string; message: any }[] = [];
@@ -136,6 +142,41 @@ export class TestServer {
     this.put(id, "gone");
   }
 
+  /** The number of an area's change has no task */
+  private tell() {
+    this.count++;
+    this.signals.forEach(({ on }) => on.onNumber(String(this.count)));
+  }
+
+  /** From the browser */
+  changeAreas(changes: AreaChange[]) {
+    for (const change of changes) {
+      const { areaId: id } = change;
+      const namedAt = "at" in change ? change.at! : this.now();
+      if (change.action === "area.create") {
+        const area = { id, ...change.after, isShared: false, namedAt };
+        this.areas = [...this.areas, area];
+      } else if (change.action === "area.update") {
+        this.editArea(id, { ...change.after, namedAt });
+      } else {
+        this.areas = this.areas.filter((area) => area.id !== id);
+        for (const task of this.open) {
+          if (task.fields.areaId !== id) continue;
+          const fields = { ...task.fields, areaId: null };
+          this.put(task.id, { ...task, fields });
+        }
+      }
+      this.tell();
+    }
+  }
+
+  editArea(id: string, given: Partial<ServerArea>) {
+    this.areas = this.areas.map((area) =>
+      area.id === id ? { ...area, ...given } : area,
+    );
+    this.tell();
+  }
+
   /** From the browser or an assistant */
   change(changes: Change[]) {
     for (const change of changes) {
@@ -203,15 +244,17 @@ export class TestServer {
       return result;
     });
     const asked = Number(request.cursor ?? 0);
-    const cursor = asked > this.count ? 0 : asked;
+    const isAll = asked > this.count || hasToStartOver(request, results);
+    const cursor = isAll ? 0 : asked;
     const changed = [...this.changedIn]
       .filter(([, count]) => count > cursor)
       .sort(([, a], [, b]) => a - b);
     const page = changed.slice(0, this.page);
     const ids = new Set([
-      ...request.operations.map(({ taskId }) => taskId),
+      ...request.operations.flatMap(({ taskId }) => taskId ?? []),
       ...page.map(([id]) => id),
     ]);
+    const more = changed.length > page.length;
     return {
       version: SYNC_VERSION,
       results,
@@ -219,18 +262,26 @@ export class TestServer {
         const task = this.tasks.get(id);
         return !task || task === "gone" ? { id, gone: true } : task;
       }),
-      cursor: String(page.at(-1)?.[1] ?? cursor),
-      more: changed.length > page.length,
+      areas: this.areas,
+      cursor: String(more ? page.at(-1)![1] : this.count),
+      more,
     };
   }
 
-  private carryOut(raw: { opId: string; taskId: string }, sentAt: Date) {
-    const { opId, taskId: id } = raw;
+  private carryOut(raw: { opId: string }, sentAt: Date): SyncResult {
+    const { opId } = raw;
+    const operation = correctClock(parseOperation(raw), sentAt, this.now());
+    if (isAreaOperation(operation)) {
+      const result = mergeAreaOperation(this.areas, operation);
+      if ("rejected" in result) return { opId, rejected: result.rejected };
+      this.changeAreas(result.changes);
+      return { opId, rejected: null };
+    }
+    const { taskId: id } = operation;
     if (this.foreign.has(id)) {
       const message = "No access to this task";
-      return { opId, rejected: { reason: "FORBIDDEN" as const, message } };
+      return { opId, rejected: { reason: "FORBIDDEN", message } };
     }
-    const operation = correctClock(parseOperation(raw), sentAt, this.now());
     const task = this.tasks.get(id);
     const result = mergeOperation(
       !task || task === "gone"
@@ -238,7 +289,10 @@ export class TestServer {
         : { ...task, role: "OWNER", archivedTaskId: task.archive ? id : null },
       this.timesOf(id),
       operation,
-      { device: "Handy", timeZone: "UTC" },
+      {
+        ...{ device: "Handy", timeZone: "UTC" },
+        areaIds: new Set(this.areas.map((area) => area.id)),
+      },
     );
     if ("rejected" in result) return { opId, rejected: result.rejected };
     this.carriedOut++;

@@ -13,7 +13,7 @@ export function LocalApp({
   session: Session;
   onLock: () => void;
 }) {
-  const { gateway, backup, sync, onTasksChanged } = session;
+  const { gateway, backup, sync, onAdopted } = session;
   const [backupOpen, setBackupOpen] = useState(false);
   const openBackup = useCallback(() => setBackupOpen(true), []);
 
@@ -58,7 +58,7 @@ export function LocalApp({
     <>
       <DaexWebView
         gateway={gateway}
-        onTasksChanged={onTasksChanged}
+        onAdopted={onAdopted}
         onOpenBackup={openBackup}
       />
       <Modal

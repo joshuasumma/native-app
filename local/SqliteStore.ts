@@ -13,6 +13,7 @@ import {
   NEW_TASK,
   notFound,
   ObjectiveSummary,
+  roleFromDevice,
   ScheduleSeries,
   TaskDetails,
   TaskFields,
@@ -108,6 +109,8 @@ export interface AreaRecord {
   id: string;
   name: string;
   parentId: string | null;
+  // With others on the server: it can be used here, but not changed
+  isShared: boolean;
   createdAt: Date;
   updatedAt: Date;
 }
@@ -252,9 +255,9 @@ export class SqliteStore implements DaexStore {
 
   async listAreas(userId: string): Promise<LoadedArea[]> {
     const areas = await this.listAreaRecords(userId);
-    return areas.map(({ id, name, parentId }) => ({
+    return areas.map(({ id, name, parentId, isShared }) => ({
       ...{ id, name, parentId },
-      role: "OWNER",
+      role: roleFromDevice(isShared),
     }));
   }
 
@@ -262,17 +265,19 @@ export class SqliteStore implements DaexStore {
   listAreaRecords(userId: string): Promise<AreaRecord[]> {
     return this.database.use(async (db) => {
       const rows = await db.all<
-        Omit<AreaRecord, "createdAt" | "updatedAt"> & {
+        Omit<AreaRecord, "createdAt" | "updatedAt" | "isShared"> & {
+          isShared: number;
           createdAt: string;
           updatedAt: string;
         }
       >(
-        `SELECT id, name, parentId, createdAt, updatedAt FROM areas
+        `SELECT id, name, parentId, isShared, createdAt, updatedAt FROM areas
          WHERE workspaceId = ? AND ownerId = ? ORDER BY createdAt, rowid`,
         [this.workspaceId, userId],
       );
       return rows.map((row) => ({
         ...row,
+        isShared: row.isShared === 1,
         createdAt: new Date(row.createdAt),
         updatedAt: new Date(row.updatedAt),
       }));

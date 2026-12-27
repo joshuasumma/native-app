@@ -35,11 +35,11 @@ const openAfterAsking = (url: string) => {
 
 export function DaexWebView({
   gateway,
-  onTasksChanged,
+  onAdopted,
   onOpenBackup,
 }: {
   gateway: LocalGateway;
-  onTasksChanged: Session["onTasksChanged"];
+  onAdopted: Session["onAdopted"];
   onOpenBackup: () => void;
 }) {
   const webViewRef = useRef<WebView>(null);
@@ -86,9 +86,11 @@ export function DaexWebView({
   }, []);
 
   useEffect(() => {
-    onTasksChanged((ids) => send({ type: "TASKS_CHANGED", ids }));
-    return () => onTasksChanged(null);
-  }, [onTasksChanged, send]);
+    onAdopted(({ taskIds: ids, areas }) =>
+      send({ type: "TASKS_CHANGED", ids, areas }),
+    );
+    return () => onAdopted(null);
+  }, [onAdopted, send]);
 
   const onMessage = async (event: WebViewMessageEvent) => {
     let message;

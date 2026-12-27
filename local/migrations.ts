@@ -91,6 +91,10 @@ export const MIGRATIONS: readonly string[] = [
     REFERENCES areas (id) ON DELETE SET NULL;
   CREATE INDEX tasks_area ON tasks (areaId);
   `,
+  `
+  -- On the server with other people: changed there, not here
+  ALTER TABLE areas ADD COLUMN isShared INTEGER NOT NULL DEFAULT 0;
+  `,
 ];
 
 export interface MigrateOptions {

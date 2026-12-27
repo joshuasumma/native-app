@@ -11,7 +11,7 @@ import { LOCAL_USER_ID, LocalGateway } from "./LocalGateway";
 import { openServerSignal } from "./serverSignal";
 import { SqliteStore } from "./SqliteStore";
 import { SyncService } from "./SyncService";
-import { SyncStore } from "./SyncStore";
+import { Adopted, SyncStore } from "./SyncStore";
 
 /** The one workspace there is so far */
 const DATABASE = "daex.db";
@@ -39,8 +39,8 @@ export interface Session {
   gateway: LocalGateway;
   backup: BackupService;
   sync: SyncService;
-  /** Tasks the sync has changed, until the next call replaces the listener */
-  onTasksChanged: (listener: ((taskIds: string[]) => void) | null) => void;
+  /** What the sync has changed, until the next call replaces the listener */
+  onAdopted: (listener: ((adopted: Adopted) => void) | null) => void;
   lock: LockTimer;
   setGraceMinutes: (minutes: number) => Promise<void>;
   /** For locking: nothing reads the database afterwards */
@@ -56,7 +56,7 @@ export async function startSession(
   const lock = new LockTimer(
     graceMinutes(await store.getSetting("lock.graceMinutes")),
   );
-  let changed: ((taskIds: string[]) => void) | null = null;
+  let adoptedListener: ((adopted: Adopted) => void) | null = null;
   const sync = new SyncService({
     store: new SyncStore(database, {
       ...WORKSPACE,
@@ -65,12 +65,12 @@ export async function startSession(
     }),
     fetch,
     openSignal: openServerSignal,
-    onAdopted: (taskIds) => changed?.(taskIds),
+    onAdopted: (adopted) => adoptedListener?.(adopted),
   });
   return {
     sync,
-    onTasksChanged: (listener) => {
-      changed = listener;
+    onAdopted: (listener) => {
+      adoptedListener = listener;
     },
     lock,
     setGraceMinutes: async (minutes) => {

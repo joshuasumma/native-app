@@ -6,8 +6,10 @@ import {
   SyncAnswer,
 } from "daex-core";
 import {
+  Adopted,
   Batch,
   Connection,
+  Contents,
   NotConnected,
   Preview,
   RejectedChange,
@@ -87,8 +89,8 @@ export interface SyncPorts {
   /** Without it, changes made elsewhere arrive with the next look */
   openSignal?: OpenSignal;
   now?: () => Date;
-  /** The interface has to show these tasks anew */
-  onAdopted?: (taskIds: string[]) => void;
+  /** The interface has to show this anew */
+  onAdopted?: (adopted: Adopted) => void;
 }
 
 /** Only HTTPS, and nothing but the host: "daex.example.org" will do */
@@ -155,8 +157,8 @@ export class SyncService {
     }
     this.offered = connection;
     try {
-      const states = await this.listStates(connection);
-      const preview = await this.ports.store.preview(connection, states);
+      const contents = await this.contentsOf(connection);
+      const preview = await this.ports.store.preview(connection, contents);
       const { server, email } = connection;
       return { ...preview, server, email };
     } catch (error) {
@@ -236,18 +238,20 @@ export class SyncService {
   }
 
   /** Asks without sending anything */
-  private async listStates({ server, token }: Connection) {
-    const states: { id: string; isGone: boolean }[] = [];
+  private async contentsOf({ server, token }: Connection): Promise<Contents> {
+    const tasks: Contents["tasks"] = [];
     let cursor: string | null = null;
     for (let i = 0; i < MOST_REQUESTS; i++) {
       const answer = await this.exchange(server, token, cursor, []);
-      states.push(
+      tasks.push(
         ...answer.states.map((state) => ({
           id: state.id,
           isGone: isGone(state),
         })),
       );
-      if (!answer.more) return states;
+      if (!answer.more) {
+        return { tasks, areaIds: answer.areas.map(({ id }) => id) };
+      }
       cursor = answer.cursor;
     }
     throw new SyncFailure("FAILED");
@@ -357,9 +361,10 @@ export class SyncService {
       if (!operations.every(({ opId }) => answered.has(opId))) {
         throw new SyncFailure("FAILED");
       }
-      const changed = await store.adopt(token, answer);
+      const adopted = await store.adopt(token, answer);
       this.cursor = answer.cursor;
-      if (changed.length && !this.stopped) onAdopted?.(changed);
+      const isAny = adopted.taskIds.length > 0 || adopted.areas;
+      if (isAny && !this.stopped) onAdopted?.(adopted);
       if (!answer.more && !batch.more) {
         this.listen({ server, token });
         return true;

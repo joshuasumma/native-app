@@ -4,6 +4,7 @@ import {
   createTasks,
   finishTask,
   parseExport,
+  parseSyncAnswer,
   SYNC_VERSION,
   updateTask,
 } from "daex-core";
@@ -40,7 +41,7 @@ async function phone({ withSignal = false } = {}) {
     fetch: (url, init) => server.fetch(url, init),
     now,
     ...(withSignal && { openSignal: server.openSignal }),
-    onAdopted: (ids) => adopted.push(ids),
+    onAdopted: ({ taskIds }) => adopted.push(taskIds),
   });
   const gateway = new LocalGateway({
     store,
@@ -144,28 +145,6 @@ describe("SyncService", () => {
   });
 
   // Until the server takes areas (requirements/bereiche-app.md, step 3)
-  it("keeps the areas here, and the tasks in them", async () => {
-    const { ask, create, connect, sync } = await newPhone();
-    const { id: areaId } = await ask("createArea", {
-      ...{ name: "Haus", parentId: null },
-    });
-    const id = await create("A");
-    await ask("createTaskAccess", {
-      ...{ id, role: "PRIVATE", organizationId: areaId },
-    });
-    await connect();
-    expect(await sync.status()).toMatchObject({ waiting: 0, rejected: 0 });
-    expect(JSON.stringify(server.requests)).not.toContain("Haus");
-    server.change(updateTask(open(server, id), { title: "B" }));
-    server.change(createTasks([{ title: "C", areaId: "unknown" }], () => "s1"));
-    await sync.syncNow();
-    const tasks = await ask("getTasks");
-    const areaOf = (title: string) =>
-      tasks.find((t: any) => t.title === title).NoteAccess[0]?.organizationId;
-    expect(areaOf("B")).toBe(areaId);
-    expect(areaOf("C")).toBeUndefined();
-  });
-
   it("carries nothing out twice when the answer is lost", async () => {
     const { create, connect, sync } = await newPhone();
     await connect();
@@ -270,6 +249,7 @@ describe("SyncService", () => {
       version: SYNC_VERSION as typeof SYNC_VERSION,
       results: [],
       states: [],
+      areas: [],
       more: false,
     };
     await expect(
@@ -296,6 +276,7 @@ describe("SyncService", () => {
     const prepare = () => sync.prepare(URL, server.code, "Handy");
     expect(await prepare()).toEqual({
       ...{ toServer: 2, toDevice: 1, toDelete: 1, isOther: false },
+      areas: { toServer: 0, toDevice: 0, toDelete: 0 },
       ...{ server: URL, email: "ich@example.org" },
     });
     expect(requests.at(-1)!.message.operations).toEqual([]);
@@ -639,6 +620,204 @@ describe("SyncService", () => {
       locked.sync.stop();
       await left.sync.disconnect();
       expect(server.signals.size).toBe(0);
+    });
+  });
+
+  describe("areas", () => {
+    /** Club > Board on the phone, with a task in Board */
+    const withAreas = async (isConnected = true) => {
+      const made = await newPhone();
+      const { ask } = made;
+      const add = async (name: string, parentId: string | null = null) =>
+        (await ask("createArea", { name, parentId })).id as string;
+      const club = await add("Verein");
+      const board = await add("Vorstand", club);
+      const id = await made.create("A");
+      await ask("createTaskAccess", { id, role: "PRIVATE", groupId: board });
+      if (isConnected) await made.connect();
+      const areaOf = async (taskId: string) => {
+        const task = (await ask("getTasks")).find((t: any) => t.id === taskId);
+        const [access] = task.NoteAccess;
+        return access ? (access.groupId ?? access.organizationId) : null;
+      };
+      const names = async () =>
+        (await ask("getAreas")).map((a: any) => a.name).sort() as string[];
+      return { ...made, add, club, board, id, areaOf, names };
+    };
+    const area = (id: string, name: string, more = {}) => ({
+      ...{ id, name, parentId: null, isShared: false, namedAt: now() },
+      ...more,
+    });
+
+    it("go to the server with their tasks, and come from there", async () => {
+      const { sync, club, board, id, names, areaOf } = await withAreas();
+      expect(server.areas).toMatchObject([
+        { id: club, name: "Verein", parentId: null },
+        { id: board, name: "Vorstand", parentId: club },
+      ]);
+      expect(server.task(id).fields.areaId).toBe(board);
+      expect(await sync.status()).toMatchObject({ waiting: 0, rejected: 0 });
+
+      // One comes before the one it belongs to
+      server.areas = [
+        area("low", "Kasse", { parentId: "top" }),
+        area("top", "Arbeit"),
+        ...server.areas,
+      ];
+      server.editArea(club, { name: "Club", namedAt: now() });
+      server.change(updateTask(open(server, id), { areaId: "low" }));
+      server.change(createTasks([{ title: "C", areaId: "top" }], () => "c"));
+      await sync.syncNow();
+      expect(await names()).toEqual(["Arbeit", "Club", "Kasse", "Vorstand"]);
+      expect([await areaOf(id), await areaOf("c")]).toEqual(["low", "top"]);
+    });
+
+    it("are told about, and not without a change", async () => {
+      const seen: boolean[] = [];
+      const { syncStore, club } = await withAreas();
+      const adopt = async () => {
+        const batch = (await syncStore.nextBatch())!;
+        const response = await server.fetch(`${URL}/api/sync`, {
+          method: "POST",
+          headers: { Authorization: `Bearer ${batch.token}` },
+          body: JSON.stringify({
+            ...{ version: SYNC_VERSION, now: now(), cursor: batch.cursor },
+            operations: batch.operations,
+          }),
+          signal: new AbortController().signal,
+        });
+        const answer = parseSyncAnswer(JSON.parse(await response.text()));
+        seen.push((await syncStore.adopt(batch.token, answer)).areas);
+      };
+      await adopt();
+      server.editArea(club, { name: "Club" });
+      await adopt();
+      await adopt();
+      expect(seen).toEqual([false, true, false]);
+    });
+
+    it("keep what is still to be sent", async () => {
+      const { ask, add, sync, club, board, id, names } = await withAreas();
+      server.failNext = "before";
+      await ask("updateArea", { id: club, name: "Verein 2" });
+      const below = await add("Fest", board);
+      await sync.syncNow();
+      server.editArea(board, { name: "Leitung" });
+      server.meanwhile = async () => {
+        await ask("updateArea", { id: below, name: "Sommerfest" });
+      };
+      await sync.syncNow();
+      expect(await names()).toEqual(["Leitung", "Sommerfest", "Verein 2"]);
+      await sync.syncNow();
+      expect(server.areas.map((a) => a.name).sort()).toEqual(await names());
+      expect(server.task(id).fields.areaId).toBe(board);
+    });
+
+    it("leave their tasks behind when deleted on either side", async () => {
+      const { ask, add, sync, club, id, names, areaOf } = await withAreas();
+      const home = await add("Zuhause");
+      const other = await ask("createTask", { noteData: { title: "B" } });
+      await ask("createTaskAccess", {
+        ...{ id: other.id, role: "PRIVATE", organizationId: home },
+      });
+      await ask("deleteArea", { id: club });
+      await sync.syncNow();
+      expect(server.areas.map((a) => a.id)).toEqual([home]);
+      expect(server.task(id).fields.areaId).toBeNull();
+      server.changeAreas([
+        { action: "area.delete", areaId: home, before: { name: "Zuhause" } },
+      ]);
+      await sync.syncNow();
+      expect(await names()).toEqual([]);
+      expect([await areaOf(id), await areaOf(other.id)]).toEqual([null, null]);
+    });
+
+    it("can be used but not changed while shared", async () => {
+      const { ask, sync, club, board, id, areaOf } = await withAreas();
+      server.editArea(board, { isShared: true });
+      await sync.syncNow();
+      expect(
+        (await ask("getAreas")).map((a: any) => [a.id, a.isShared]),
+      ).toEqual(
+        expect.arrayContaining([
+          [club, false],
+          [board, true],
+        ]),
+      );
+      for (const [event, payload] of [
+        ["updateArea", { id: board, name: "X" }],
+        ["createArea", { name: "X", parentId: board }],
+        ["deleteArea", { id: board }],
+        // Would delete the one below as well
+        ["deleteArea", { id: club }],
+      ] as const) {
+        await expect(ask(event, payload)).rejects.toThrow("No right");
+      }
+      await ask("deleteTaskAccess", { id, accessId: `area:${id}` });
+      expect(await areaOf(id)).toBeNull();
+      await ask("createTaskAccess", { id, role: "PRIVATE", groupId: board });
+      await sync.syncNow();
+      expect(server.task(id).fields.areaId).toBe(board);
+      await sync.disconnect();
+      await ask("updateArea", { id: board, name: "Meiner" });
+    });
+
+    it("come back with their tasks when the server refuses", async () => {
+      const { ask, sync, club, board, id, areaOf, names } = await withAreas();
+      await ask("deleteArea", { id: club });
+      expect(await areaOf(id)).toBeNull();
+      server.editArea(board, { isShared: true });
+      await sync.syncNow();
+      expect(await names()).toEqual(["Verein", "Vorstand"]);
+      expect(await areaOf(id)).toBe(board);
+      expect(await sync.listRejected()).toMatchObject([
+        { isArea: true, title: "Verein", reason: "FORBIDDEN" },
+        { isArea: true, title: "Vorstand", reason: "FORBIDDEN" },
+      ]);
+      await sync.dismissRejected();
+      expect(await sync.listRejected()).toEqual([]);
+    });
+
+    it("are counted before connecting", async () => {
+      server.areas = [area("work", "Arbeit"), area("home", "Zuhause")];
+      const { sync, connect, club } = await withAreas(false);
+      const none = { toServer: 0, toDevice: 0, toDelete: 0 };
+      expect(await sync.prepare(URL, server.code, "Handy")).toMatchObject({
+        areas: { toServer: 2, toDevice: 2, toDelete: 0 },
+      });
+      await sync.accept();
+      await sync.disconnect();
+      expect(await sync.prepare(URL, server.code, "Handy")).toMatchObject({
+        areas: none,
+      });
+      server.areas = server.areas.filter(
+        (a) => ![a.id, a.parentId].includes(club),
+      );
+      expect(await sync.prepare(URL, server.code, "Handy")).toMatchObject({
+        areas: { ...none, toDelete: 2 },
+      });
+      await connect();
+      expect(server.areas).toHaveLength(2);
+    });
+
+    it("are copied to another account, with their tasks", async () => {
+      const { sync, connect, club, board, names, ask } = await withAreas();
+      await sync.disconnect();
+      server = new TestServer(now);
+      server.accountId = "account-2";
+      server.areas = [area("work", "Arbeit")];
+      expect(await sync.prepare(URL, server.code, "Handy")).toMatchObject({
+        ...{ isOther: true, areas: { toServer: 2, toDevice: 1, toDelete: 0 } },
+      });
+      await connect();
+      expect(await names()).toEqual(["Arbeit", "Verein", "Vorstand"]);
+      const byName = (name: string) =>
+        server.areas.find((a) => a.name === name)!;
+      expect(byName("Vorstand").parentId).toBe(byName("Verein").id);
+      expect([club, board]).not.toContain(byName("Vorstand").id);
+      const [task] = await ask("getTasks");
+      expect(server.task(task.id).fields.areaId).toBe(byName("Vorstand").id);
+      expect(await sync.status()).toMatchObject({ waiting: 0, rejected: 0 });
     });
   });
 
