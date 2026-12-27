@@ -18,7 +18,7 @@ const days = (n: number) => vi.setSystemTime(Date.now() + n * 86_400_000);
 let server: TestServer;
 
 /** One phone, as session.ts puts it together */
-async function phone() {
+async function phone({ withSignal = false } = {}) {
   const database = memoryDatabase();
   await migrate(database, { backup: async () => {} });
   const options = { workspaceId: "local", now };
@@ -33,6 +33,7 @@ async function phone() {
     store: syncStore,
     fetch: (url, init) => server.fetch(url, init),
     now,
+    ...(withSignal && { openSignal: server.openSignal }),
     onAdopted: (ids) => adopted.push(ids),
   });
   const gateway = new LocalGateway({
@@ -73,8 +74,8 @@ const open = (server: TestServer, id: string) => ({
 });
 
 const phones: Awaited<ReturnType<typeof phone>>[] = [];
-const newPhone = async () => {
-  const made = await phone();
+const newPhone = async (options?: Parameters<typeof phone>[0]) => {
+  const made = await phone(options);
   phones.push(made);
   return made;
 };
@@ -518,6 +519,98 @@ describe("SyncService", () => {
       await expect(connectTo(URL)).rejects.toMatchObject({ problem });
     }
     expect(await sync.status()).toMatchObject({ server: null });
+  });
+
+  describe("with the signal", () => {
+    const settle = () => vi.advanceTimersByTimeAsync(0);
+    const listening = () => newPhone({ withSignal: true });
+
+    it("fetches at once what was done elsewhere", async () => {
+      const { create, connect, titles } = await listening();
+      const id = await create("Alt");
+      await connect();
+      server.change([updateTask(open(server, id), { title: "Neu" })].flat());
+      await settle();
+      expect(await titles()).toEqual(["Neu"]);
+    });
+
+    it("does not ask because of its own changes", async () => {
+      const { create, connect, rename, sync } = await listening();
+      const id = await create("A");
+      await connect();
+      await rename(id, "B");
+      const before = server.requests.length;
+      await sync.syncNow();
+      await settle();
+      expect(server.task(id).fields.title).toBe("B");
+      expect(server.requests.length).toBe(before + 1);
+    });
+
+    it("asks once more when told while it is running", async () => {
+      const { create, connect, titles, sync } = await listening();
+      const id = await create("Alt");
+      await connect();
+      // The answer is on its way already
+      server.meanwhile = async () => {
+        server.change([updateTask(open(server, id), { title: "Neu" })].flat());
+      };
+      await sync.syncNow();
+      expect(await titles()).toEqual(["Neu"]);
+    });
+
+    it("opens it again with the next sync, not by itself", async () => {
+      const { create, connect, titles } = await listening();
+      const id = await create("Alt");
+      await connect();
+      const asked = server.requests.length;
+      server.endSignals();
+      server.change([updateTask(open(server, id), { title: "Neu" })].flat());
+      await vi.advanceTimersByTimeAsync(59_000);
+      expect(server.signals.size).toBe(0);
+      expect(server.requests.length).toBe(asked);
+      await vi.advanceTimersByTimeAsync(2_000);
+      expect(server.signals.size).toBe(1);
+      expect(await titles()).toEqual(["Neu"]);
+    });
+
+    it("learns at once that the device was removed", async () => {
+      const { connect, sync } = await listening();
+      await connect();
+      const [token] = server.tokens;
+      server.tokens.delete(token);
+      server.endSignals(token);
+      await settle();
+      expect(await sync.status()).toMatchObject({ problem: "REMOVED" });
+      expect(server.signals.size).toBe(0);
+    });
+
+    it("does not hurry a server that fails", async () => {
+      const { create, connect, sync } = await listening();
+      const id = await create("Alt");
+      await connect();
+      server.failNext = 500;
+      await sync.syncNow();
+      const asked = server.requests.length;
+      server.change([updateTask(open(server, id), { title: "Neu" })].flat());
+      await settle();
+      expect(server.requests.length).toBe(asked);
+    });
+
+    it("closes it when locked, disconnected or never connected", async () => {
+      const [locked, left, never] = [
+        await listening(),
+        await listening(),
+        await listening(),
+      ];
+      await never.sync.syncNow();
+      expect(server.signals.size).toBe(0);
+      await locked.connect();
+      await left.connect();
+      expect(server.signals.size).toBe(2);
+      locked.sync.stop();
+      await left.sync.disconnect();
+      expect(server.signals.size).toBe(0);
+    });
   });
 
   it("pauses when the versions don't fit", async () => {

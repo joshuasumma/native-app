@@ -40,6 +40,20 @@ export type Fetch = (
   },
 ) => Promise<{ status: number; text(): Promise<string> }>;
 
+/**
+ * Opens the channel on which the server says that something changed, not what
+ * (decision 0012). Returns what closes it.
+ */
+export type OpenSignal = (
+  connection: { server: string; token: string },
+  on: {
+    /** How far the server is, comparable to the cursor */
+    onNumber: (number: string) => void;
+    /** It is closed; `byServer`: on purpose, e.g. the device was removed */
+    onEnd: (byServer: boolean) => void;
+  },
+) => () => void;
+
 export type SyncProblem =
   // No network, or the server doesn't answer
   | "OFFLINE"
@@ -70,6 +84,8 @@ export interface Offer extends Preview {
 export interface SyncPorts {
   store: SyncStore;
   fetch: Fetch;
+  /** Without it, changes made elsewhere arrive with the next look */
+  openSignal?: OpenSignal;
   now?: () => Date;
   /** The interface has to show these tasks anew */
   onAdopted?: (taskIds: string[]) => void;
@@ -99,6 +115,11 @@ export class SyncService {
   // Paired, but not agreed to yet
   private offered: Connection | null = null;
   private attempt = 0;
+  // Open for the connection with this token
+  private signal: { token: string; close: () => void } | null = null;
+  // How far we are, and how far the server says it is
+  private cursor: string | null = null;
+  private signalled: string | null = null;
 
   constructor(private readonly ports: SyncPorts) {
     this.now = ports.now ?? (() => new Date());
@@ -243,6 +264,7 @@ export class SyncService {
   async disconnect(): Promise<void> {
     const credentials = await this.ports.store.credentials();
     await this.ports.store.disconnect();
+    this.closeSignal();
     this.abort?.abort();
     await this.running;
     if (credentials) await this.leave(credentials);
@@ -282,6 +304,7 @@ export class SyncService {
   stop(): void {
     this.stopped = true;
     clearTimeout(this.timer);
+    this.closeSignal();
     this.abort?.abort();
     this.listeners.clear();
   }
@@ -294,6 +317,9 @@ export class SyncService {
         isConnected = await this.exchangeAll();
         this.failures = 0;
         this.problem = null;
+        // Told while it was running, and not in the answer yet
+        if (this.isBehind()) this.again = true;
+        this.signalled = null;
       } catch (error) {
         if (this.stopped) return;
         if (error instanceof NotConnected) {
@@ -332,10 +358,53 @@ export class SyncService {
         throw new SyncFailure("FAILED");
       }
       const changed = await store.adopt(token, answer);
+      this.cursor = answer.cursor;
       if (changed.length && !this.stopped) onAdopted?.(changed);
-      if (!answer.more && !batch.more) return true;
+      if (!answer.more && !batch.more) {
+        this.listen({ server, token });
+        return true;
+      }
     }
     throw new SyncFailure("FAILED");
+  }
+
+  /** Only after a sync that worked, so it never tries on its own */
+  private listen(connection: { server: string; token: string }) {
+    const { openSignal } = this.ports;
+    const { token } = connection;
+    if (!openSignal || this.stopped || this.signal?.token === token) return;
+    this.closeSignal();
+    const signal = { token, close: () => {} };
+    this.signal = signal;
+    signal.close = openSignal(connection, {
+      onNumber: (number) => {
+        if (this.signal !== signal || !/^\d{1,18}$/.test(number)) return;
+        this.signalled = number;
+        // Otherwise looked at when it is through. And a server that is there
+        // but fails is not asked more often because of this
+        const mayAsk = !this.problem || this.problem === "OFFLINE";
+        if (!this.running && mayAsk && this.isBehind()) this.syncNow();
+      },
+      onEnd: (byServer) => {
+        if (this.signal !== signal) return;
+        this.signal = null;
+        // The answer says why
+        if (byServer) this.syncNow();
+      },
+    });
+  }
+
+  private closeSignal() {
+    const { signal } = this;
+    this.signal = null;
+    this.signalled = null;
+    signal?.close();
+  }
+
+  /** What we did ourselves is told as well, but is in the cursor already */
+  private isBehind(): boolean {
+    if (this.signalled === null) return false;
+    return BigInt(this.signalled) > BigInt(this.cursor ?? "0");
   }
 
   private async exchange(

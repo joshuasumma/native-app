@@ -12,7 +12,7 @@ import {
   TaskFields,
   TaskState,
 } from "daex-core";
-import { Fetch } from "../SyncService";
+import { Fetch, OpenSignal } from "../SyncService";
 
 /**
  * A DAEX server in memory, for one user: the rules are daex-core's, as on the
@@ -31,6 +31,12 @@ export class TestServer {
   failNext: "before" | "after" | number | null = null;
   /** While a request is being answered */
   meanwhile: (() => Promise<void>) | null = null;
+
+  /** Told at once, like the real one tells within a second */
+  readonly signals = new Set<{
+    token: string;
+    on: Parameters<OpenSignal>[1];
+  }>();
 
   private readonly times = new Map<string, ChangeTimes>();
   private readonly results = new Map<string, SyncResult>();
@@ -73,6 +79,22 @@ export class TestServer {
     };
   };
 
+  readonly openSignal: OpenSignal = ({ token }, on) => {
+    const signal = { token, on };
+    this.signals.add(signal);
+    on.onNumber(String(this.count));
+    return () => this.signals.delete(signal);
+  };
+
+  /** All connections break, or the server ends those of one device */
+  endSignals(token?: string) {
+    for (const signal of [...this.signals]) {
+      if (token && signal.token !== token) continue;
+      this.signals.delete(signal);
+      signal.on.onEnd(!!token);
+    }
+  }
+
   private answer(url: string, message: any, token?: string) {
     if (url.endsWith("/api/sync/pair")) {
       if (message.code !== this.code) {
@@ -107,6 +129,7 @@ export class TestServer {
   private put(id: string, task: TaskState | "gone") {
     this.tasks.set(id, task);
     this.changedIn.set(id, ++this.count);
+    this.signals.forEach(({ on }) => on.onNumber(String(this.count)));
   }
 
   remove(id: string) {

@@ -8,6 +8,7 @@ import { deviceFolders } from "./expoFolders";
 import { deviceKeyVault } from "./expoKeys";
 import { graceMinutes, LockTimer } from "./lock";
 import { LOCAL_USER_ID, LocalGateway } from "./LocalGateway";
+import { openServerSignal } from "./serverSignal";
 import { SqliteStore } from "./SqliteStore";
 import { SyncService } from "./SyncService";
 import { SyncStore } from "./SyncStore";
@@ -63,6 +64,7 @@ export async function startSession(
       newId: randomUUID,
     }),
     fetch,
+    openSignal: openServerSignal,
     onAdopted: (taskIds) => changed?.(taskIds),
   });
   return {
