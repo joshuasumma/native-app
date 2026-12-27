@@ -1,6 +1,7 @@
 import { randomUUID } from "node:crypto";
 import {
   Actor,
+  Change,
   createSubtasks,
   createTasks,
   deleteSubtasks,
@@ -135,6 +136,21 @@ describe("SqliteStore on the device", () => {
       expect(await store.loadTask("me", "t1")).toBeNull();
     },
   );
+
+  it("finishes a task at the time it happened", async () => {
+    const { store } = await setup();
+    await store.commit(
+      actor,
+      createTasks([{ title: "A" }], () => "t1"),
+    );
+    const at = new Date("2026-12-20T08:00:00.000Z");
+    const [change] = finishTask((await store.loadTask("me", "t1"))!);
+    await store.commit(actor, [{ ...change, at } as Change]);
+    expect((await store.findTask("me", "t1"))!.archive).toEqual({
+      type: "COMPLETED",
+      at,
+    });
+  });
 
   it("empties the trash after 30 days, finished tasks never", async () => {
     const { database, store, clock, load } = await withTask();

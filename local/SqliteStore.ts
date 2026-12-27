@@ -5,6 +5,7 @@ import {
   ChangeResult,
   DaexExport,
   DaexStore,
+  DatedSubtask,
   LoadedArchivedTask,
   LoadedTask,
   NEW_TASK,
@@ -534,7 +535,14 @@ export class SqliteStore implements DaexStore {
           `INSERT INTO tasks
              (id, workspaceId, ownerId, createdAt, updatedAt, ${names.join()})
            VALUES (?, ?, ?, ?, ?, ${names.map(() => "?").join()})`,
-          [change.taskId, this.workspaceId, actor.userId, now, now, ...values],
+          [
+            change.taskId,
+            this.workspaceId,
+            actor.userId,
+            change.createdAt?.toISOString() ?? now,
+            now,
+            ...values,
+          ],
         );
         return { taskId: change.taskId };
       }
@@ -573,11 +581,31 @@ export class SqliteStore implements DaexStore {
           "UPDATE tasks SET archiveType = ?, archivedAt = ? WHERE id = ?",
           [
             change.action === "task.finish" ? "COMPLETED" : "DELETED",
-            now,
+            change.at?.toISOString() ?? now,
             taskId,
           ],
         );
         return { taskId, archivedTaskId: taskId };
+      }
+
+      case "archive.update": {
+        const { taskId, after, subtasks } = change;
+        const { names, values } = columnsOf(after);
+        const set = [...names, "updatedAt"].map((name) => `${name} = ?`);
+        const count = await db.run(
+          `UPDATE tasks SET ${set.join()}
+           WHERE id = ? AND workspaceId = ? AND ownerId = ?
+             AND archiveType IS NOT NULL`,
+          [...values, now, taskId, this.workspaceId, actor.userId],
+        );
+        if (!count) throw notFound("Archived task");
+        if (subtasks) {
+          await db.run("DELETE FROM subtasks WHERE taskId = ?", [taskId]);
+          for (const subtask of subtasks) {
+            await this.addSubtask(db, taskId, subtask);
+          }
+        }
+        return { taskId };
       }
 
       case "task.restore": {
@@ -595,19 +623,7 @@ export class SqliteStore implements DaexStore {
       case "subtask.create": {
         const { taskId, subtaskId, after } = change;
         await this.demandOpen(db, actor, taskId);
-        await db.run(
-          `INSERT INTO subtasks
-             (id, workspaceId, taskId, text, isFinished, createdAt)
-           VALUES (?, ?, ?, ?, ?, ?)`,
-          [
-            subtaskId,
-            this.workspaceId,
-            taskId,
-            after.text,
-            Number(after.isFinished),
-            after.createdAt.toISOString(),
-          ],
-        );
+        await this.addSubtask(db, taskId, { id: subtaskId, ...after });
         return { taskId };
       }
 
@@ -639,6 +655,23 @@ export class SqliteStore implements DaexStore {
         return { taskId };
       }
     }
+  }
+
+  private addSubtask(
+    db: SqlConnection,
+    taskId: string,
+    { id, text, isFinished, createdAt }: DatedSubtask,
+  ): Promise<number> {
+    return db.run(
+      `INSERT INTO subtasks
+         (id, workspaceId, taskId, text, isFinished, createdAt)
+       VALUES (?, ?, ?, ?, ?, ?)`,
+      [
+        ...[id, this.workspaceId, taskId, text],
+        Number(isFinished),
+        createdAt.toISOString(),
+      ],
+    );
   }
 
   /** The same entries the server writes to its activity log */
