@@ -48,13 +48,26 @@ const AREA_REASONS: Record<string, string> = {
 const count = (n: number, one: string, many: string) =>
   `${n} ${n === 1 ? one : many}`;
 const tasks = (n: number) => count(n, "Aufgabe", "Aufgaben");
+const PROJECT_REASONS: Record<string, string> = {
+  GONE: "Auf dem Server gelöscht, oder inzwischen mit anderen geteilt",
+  FORBIDDEN: "Dafür fehlt dir das Recht",
+  CONFLICT: "Zwei Aufgaben hätten aufeinander gewartet",
+  INVALID: "Vom Server nicht angenommen",
+};
+
 /** "2 Aufgaben und 1 Bereich", and whether that is more than one */
-const contents = (nTasks: number, nAreas: number) => ({
-  text: nAreas
-    ? `${tasks(nTasks)} und ${count(nAreas, "Bereich", "Bereiche")}`
-    : tasks(nTasks),
-  isOne: nTasks === 1 && !nAreas,
-});
+const contents = (nTasks: number, nAreas: number, nProjects: number) => {
+  const others = [
+    nProjects && count(nProjects, "Projekt", "Projekte"),
+    nAreas && count(nAreas, "Bereich", "Bereiche"),
+  ].filter((part) => !!part);
+  const parts = [tasks(nTasks), ...others];
+  const last = parts.length > 1 ? ` und ${parts.pop()}` : "";
+  return {
+    text: parts.join(", ") + last,
+    isOne: nTasks === 1 && !others.length,
+  };
+};
 
 const problemOf = (error: unknown) =>
   error instanceof SyncFailure
@@ -152,8 +165,12 @@ export function SyncSection({
       ],
     );
 
-  const toServer = offer && contents(offer.toServer, offer.areas.toServer);
-  const toDevice = offer && contents(offer.toDevice, offer.areas.toDevice);
+  const toServer =
+    offer &&
+    contents(offer.toServer, offer.areas.toServer, offer.projects.toServer);
+  const toDevice =
+    offer &&
+    contents(offer.toDevice, offer.areas.toDevice, offer.projects.toDevice);
 
   return (
     <>
@@ -206,6 +223,13 @@ export function SyncSection({
               ? `\n${tasks(offer.toDelete)} auf dem Server endgültig gelöscht: ${
                   offer.toDelete === 1 ? "verschwindet" : "verschwinden"
                 } auch hier.`
+              : ""}
+            {offer.projects.toDelete
+              ? `\n${count(offer.projects.toDelete, "Projekt", "Projekte")} auf dem Server gelöscht: ${
+                  offer.projects.toDelete === 1
+                    ? "verschwindet"
+                    : "verschwinden"
+                } auch hier, die Aufgaben darin bleiben.`
               : ""}
             {offer.areas.toDelete
               ? `\n${count(offer.areas.toDelete, "Bereich", "Bereiche")} auf dem Server gelöscht: ${
@@ -283,15 +307,19 @@ export function SyncSection({
             Das hat der Server nicht übernommen. Texte daraus kannst du gedrückt
             halten und kopieren:
           </Text>
-          {rejected.map(({ opId, isArea, title, reason, text, isOnlyHere }) => (
-            <Text key={opId} selectable style={styles.text}>
-              {isArea
-                ? `• Bereich ${title}: ${AREA_REASONS[reason] ?? AREA_REASONS.INVALID}`
-                : `• ${title || "Gelöschte Aufgabe"}: ${REASONS[reason] ?? REASONS.INVALID}`}
-              {isOnlyHere ? ". Sie bleibt nur auf diesem Gerät." : ""}
-              {text && !isOnlyHere ? `\n${text}` : ""}
-            </Text>
-          ))}
+          {rejected.map(
+            ({ opId, title, reason, text, isOnlyHere, ...about }) => (
+              <Text key={opId} selectable style={styles.text}>
+                {about.isProject
+                  ? `• Projekt ${title ?? ""}: ${PROJECT_REASONS[reason] ?? PROJECT_REASONS.INVALID}`
+                  : about.isArea
+                    ? `• Bereich ${title}: ${AREA_REASONS[reason] ?? AREA_REASONS.INVALID}`
+                    : `• ${title || "Gelöschte Aufgabe"}: ${REASONS[reason] ?? REASONS.INVALID}`}
+                {isOnlyHere ? ". Sie bleibt nur auf diesem Gerät." : ""}
+                {text && !isOnlyHere ? `\n${text}` : ""}
+              </Text>
+            ),
+          )}
           {rejected.some(({ isOnlyHere }) => !isOnlyHere) && (
             <Button
               label="Gesehen, Hinweise entfernen"

@@ -10,17 +10,30 @@ import {
   DoneTask,
   LoadedArchivedTask,
   LoadedArea,
+  LoadedProject,
   LoadedTask,
   NEW_TASK,
   notFound,
   ObjectiveSummary,
+  ProjectChange,
+  ProjectTask,
   roleFromDevice,
+  Project,
   ScheduleSeries,
   TaskDetails,
   TaskFields,
   TaskSummary,
 } from "daex-core";
 import { Database, SqlConnection, SqlValue } from "./database";
+import {
+  applyToProject,
+  leaveDependencies,
+  ProjectRecord,
+  readBlockers,
+  readProjects,
+  toLogged,
+  writeProject,
+} from "./projectRows";
 
 /** How long deleted tasks stay (decision 0006); finished ones stay for good */
 export const TRASH_DAYS = 30;
@@ -141,6 +154,33 @@ function toExportedAccount(value: string | undefined): DaexExport["sync"] {
   return { server, accountId };
 }
 
+type ExportedProject = Omit<DaexExport["projects"][number], "ownerId">;
+
+function toProject(project: ExportedProject): Project {
+  const date = (value: string | null) => value && new Date(value);
+  return {
+    ...project,
+    startDate: date(project.startDate) || null,
+    dueDate: date(project.dueDate) || null,
+    completedAt: date(project.completedAt) || null,
+    cancelledAt: date(project.cancelledAt) || null,
+    createdAt: new Date(project.createdAt),
+    lists: project.lists.map((list) => ({
+      ...list,
+      startDate: date(list.startDate) || null,
+      dueDate: date(list.dueDate) || null,
+    })),
+    milestones: project.milestones.map((milestone) => ({
+      ...milestone,
+      date: new Date(milestone.date),
+    })),
+    baselines: project.baselines.map((baseline) => ({
+      ...baseline,
+      createdAt: new Date(baseline.createdAt),
+    })),
+  };
+}
+
 export interface SqliteStoreOptions {
   workspaceId: string;
   now?: () => Date;
@@ -177,6 +217,12 @@ export class SqliteStore implements DaexStore {
         name: string;
         parentId: string | null;
       }>("SELECT id, name, parentId FROM areas WHERE id = ?", [task.areaId]);
+      const blockers = await readBlockers(db, this.workspaceId);
+      const projects = await db.all<{ id: string; name: string }>(
+        `SELECT projects.id, projects.name FROM projects
+         JOIN lists ON lists.projectId = projects.id WHERE lists.id = ?`,
+        [task.listId],
+      );
       return {
         id: task.id,
         title: task.title,
@@ -203,8 +249,9 @@ export class SqliteStore implements DaexStore {
           id,
           name,
         })),
+        projects,
+        blockedBy: blockers.get(taskId) ?? [],
         // Not on the device yet
-        projects: [],
         collections: [],
         objective: null,
         keyResult: null,
@@ -302,10 +349,85 @@ export class SqliteStore implements DaexStore {
     });
   }
 
-  listOpenTasks(userId: string): Promise<TaskSummary[]> {
+  async listProjects(userId: string): Promise<LoadedProject[]> {
+    const projects = await this.listProjectRecords(userId);
+    return projects.map(({ ownerId: _, updatedAt: __, ...project }) => ({
+      ...project,
+      ...{ role: "OWNER", isShared: false },
+    }));
+  }
+
+  /** The same with their dates, the oldest first */
+  listProjectRecords(userId: string): Promise<ProjectRecord[]> {
+    return this.database.use(async (db) => {
+      const projects = await readProjects(db, this.workspaceId);
+      return projects.filter(({ ownerId }) => ownerId === userId);
+    });
+  }
+
+  commitProjects(actor: Actor, changes: ProjectChange[]): Promise<void> {
+    const owner = { workspaceId: this.workspaceId, userId: actor.userId };
+    return this.database.transaction(async (db) => {
+      for (const change of changes) {
+        await applyToProject(db, owner, change, this.now());
+        const { action, projectId } = change;
+        await this.writeLog(db, actor, action, projectId, toLogged(change));
+      }
+    });
+  }
+
+  async listProjectTasks(
+    userId: string,
+    projectId: string,
+  ): Promise<ProjectTask[]> {
+    const tasks = await this.listInProjects(userId, projectId);
+    return tasks.map(({ id, fields, archive }) => ({
+      id,
+      title: fields.title,
+      listId: fields.listId,
+      position: fields.position,
+      dueDate: fields.dueDate,
+      timeEffortMinutes: fields.timeEffortMinutes,
+      remainingEffortMinutes: fields.remainingEffortMinutes,
+      kanbanStatus: fields.kanbanStatus,
+      waitingFor: fields.waitingFor,
+      followUpAt: fields.followUpAt,
+      completedAt: archive?.at ?? null,
+    }));
+  }
+
+  /** What is in a project, or in any; open or finished, by its place */
+  listInProjects(userId: string, projectId?: string): Promise<TaskRecord[]> {
     return this.database.use(async (db) => {
       const rows = await db.all<TaskRow>(
-        `SELECT * FROM tasks
+        `SELECT tasks.* FROM tasks JOIN lists ON lists.id = tasks.listId
+         WHERE tasks.workspaceId = ? AND tasks.ownerId = ?
+           AND archiveType IS NOT 'DELETED'
+           ${projectId === undefined ? "" : "AND lists.projectId = ?"}
+         ORDER BY tasks.position, tasks.id`,
+        [
+          ...[this.workspaceId, userId],
+          ...(projectId === undefined ? [] : [projectId]),
+        ],
+      );
+      return rows.map(toRecord);
+    });
+  }
+
+  /** Open tasks that hold up others, by the id of the one that waits */
+  listBlockers(): Promise<Map<string, { id: string; title: string }[]>> {
+    return this.database.use((db) => readBlockers(db, this.workspaceId));
+  }
+
+  listOpenTasks(userId: string): Promise<TaskSummary[]> {
+    return this.database.use(async (db) => {
+      const blockers = await readBlockers(db, this.workspaceId);
+      const rows = await db.all<TaskRow & { projectName: string | null }>(
+        `SELECT tasks.*, (
+           SELECT projects.name FROM projects
+           JOIN lists ON lists.projectId = projects.id
+           WHERE lists.id = tasks.listId
+         ) AS projectName FROM tasks
          WHERE workspaceId = ? AND ownerId = ? AND archiveType IS NULL
            AND activeStatus <> 'TRASH' AND storeStatus <> 'DELETED'
            AND title <> ''
@@ -325,7 +447,8 @@ export class SqliteStore implements DaexStore {
         waitingFor: row.waitingFor,
         followUpAt: row.followUpAt,
         isOwner: true,
-        projectNames: [],
+        projectNames: row.projectName ? [row.projectName] : [],
+        blockedBy: blockers.get(row.id) ?? [],
       }));
     });
   }
@@ -503,6 +626,7 @@ export class SqliteStore implements DaexStore {
          WHERE workspaceId = ? ORDER BY createdAt, rowid`,
         where,
       );
+      const projects = await readProjects(db, this.workspaceId);
       const tasks = await db.all<TaskRow>(
         "SELECT * FROM tasks WHERE workspaceId = ? ORDER BY createdAt, rowid",
         where,
@@ -526,9 +650,11 @@ export class SqliteStore implements DaexStore {
 
       const data: DaexExport = {
         format: "daex-export",
-        version: 4,
+        version: 5,
         exportedAt: this.now().toISOString(),
         areas: areas.map((row) => ({ ...row })),
+        // Dates become text
+        projects: JSON.parse(JSON.stringify(projects)),
         tasks: tasks.map((row) => ({
           ...toFields(row),
           dueDate: row.dueDate,
@@ -580,6 +706,7 @@ export class SqliteStore implements DaexStore {
       const [{ count }] = await db.all<{ count: number }>(
         `SELECT (SELECT count(*) FROM tasks) +
                 (SELECT count(*) FROM areas) +
+                (SELECT count(*) FROM projects) +
                 (SELECT count(*) FROM changes) AS count`,
       );
       if (count) throw new Error("Only an empty database can be filled");
@@ -597,6 +724,14 @@ export class SqliteStore implements DaexStore {
       await db.run("PRAGMA defer_foreign_keys = ON", []);
       for (const area of data.areas) {
         await insert("areas", { ...area, workspaceId });
+      }
+      for (const { ownerId: userId, ...project } of data.projects) {
+        await writeProject(
+          db,
+          { workspaceId, userId },
+          toProject(project),
+          new Date(project.updatedAt),
+        );
       }
       for (const task of data.tasks) {
         const { subtasks, archive, ...columns } = task;
@@ -710,6 +845,9 @@ export class SqliteStore implements DaexStore {
           now,
           taskId,
         ]);
+        if (change.after.listId !== undefined) {
+          await leaveDependencies(db, taskId);
+        }
         return { taskId };
       }
 
@@ -752,6 +890,7 @@ export class SqliteStore implements DaexStore {
           [...values, now, taskId, this.workspaceId, actor.userId],
         );
         if (!count) throw notFound("Archived task");
+        if (after.listId !== undefined) await leaveDependencies(db, taskId);
         if (subtasks) {
           await db.run("DELETE FROM subtasks WHERE taskId = ?", [taskId]);
           for (const subtask of subtasks) {

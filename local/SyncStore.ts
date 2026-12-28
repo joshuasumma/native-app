@@ -1,10 +1,13 @@
 import {
   applyAreas,
+  applyProjects,
   applyState,
   AreaState,
   CoreError,
   isGone,
   parseOperation,
+  Project,
+  ProjectState,
   SYNC_PAGE,
   SyncAnswer,
   SyncOperation,
@@ -12,6 +15,13 @@ import {
   TaskState,
 } from "daex-core";
 import { Database, SqlConnection } from "./database";
+import {
+  isAboutProject,
+  PART_NAMES,
+  readProjects,
+  removeProject,
+  writeProject,
+} from "./projectRows";
 import {
   ADOPTED_AT,
   columnsOf,
@@ -46,9 +56,20 @@ export interface Batch {
   token: string;
   cursor: string | null;
   // As JSON values, in order
-  operations: { opId: string; taskId?: string; areaId?: string }[];
+  operations: {
+    opId: string;
+    taskId?: string;
+    areaId?: string;
+    projectId?: string;
+  }[];
   // More are waiting than fit into one request
   more: boolean;
+}
+
+interface Counts {
+  toServer: number;
+  toDevice: number;
+  toDelete: number;
 }
 
 /** What connecting would do; nothing has happened yet */
@@ -59,8 +80,9 @@ export interface Preview {
   toDevice: number;
   // Here, but deleted for good there
   toDelete: number;
-  // The same for areas
-  areas: { toServer: number; toDevice: number; toDelete: number };
+  // The same for areas and projects
+  areas: Counts;
+  projects: Counts;
   // The tasks were connected to another account before
   isOther: boolean;
 }
@@ -69,6 +91,7 @@ export interface Preview {
 export interface Contents {
   tasks: { id: string; isGone: boolean }[];
   areaIds: string[];
+  projectIds: string[];
 }
 
 /** What looks different now */
@@ -76,13 +99,16 @@ export interface Adopted {
   taskIds: string[];
   // Any of them, or that one came or went
   areas: boolean;
+  // The same for projects and what is in them
+  projects: boolean;
 }
 
 /** What the user did here and the server did not carry out */
 export interface RejectedChange {
   opId: string;
   isArea: boolean;
-  // Or the name of the area
+  isProject: boolean;
+  // Or the name of the area or project
   title: string | null;
   reason: string;
   // What was written and is not on the server
@@ -119,6 +145,26 @@ function toMessage({ opId, taskId, action, createdAt, before, after }: LogRow) {
   });
   const [had, wanted] = parts;
   const subtaskId = had.subtaskId ?? wanted.subtaskId;
+  if (isAboutProject(action)) {
+    const { rest } = { rest: { ...had.rest, ...wanted.rest } };
+    const names = PART_NAMES.filter((name) => name in rest);
+    const withoutNames = (fields: Record<string, unknown>) =>
+      Object.fromEntries(
+        Object.entries(fields).filter(
+          ([name]) => !names.some((known) => known === name),
+        ),
+      );
+    const isUpdate = action.endsWith(".update");
+    const isNew =
+      action.endsWith(".create") && !action.startsWith("dependency.");
+    return {
+      // Kept in the same column
+      ...{ opId, projectId: taskId, action, at: createdAt },
+      ...Object.fromEntries(names.map((name) => [name, rest[name]])),
+      ...(isUpdate && { before: withoutNames(had.rest) }),
+      ...((isUpdate || isNew) && { after: withoutNames(wanted.rest) }),
+    };
+  }
   if (action.startsWith("area.")) {
     return {
       // Kept in the same column
@@ -137,6 +183,14 @@ function toMessage({ opId, taskId, action, createdAt, before, after }: LogRow) {
     ...(action.endsWith(".create") && { after: wanted.rest }),
   };
 }
+
+/** The entries of all areas, or of all projects */
+const ABOUT = {
+  areas: "action LIKE 'area.%'",
+  projects: ["project", "list", "milestone", "dependency", "baseline"]
+    .map((name) => `action LIKE '${name}.%'`)
+    .join(" OR "),
+};
 
 const marks = (values: unknown[]) => values.map(() => "?").join();
 
@@ -172,7 +226,7 @@ export class SyncStore {
 
   preview(
     { server, accountId }: Account,
-    { tasks: states, areaIds }: Contents,
+    { tasks: states, areaIds, projectIds }: Contents,
   ): Promise<Preview> {
     return this.database.use(async (db) => {
       const known = await this.account(db);
@@ -184,48 +238,62 @@ export class SyncStore {
       );
       const here = new Set(rows.map(({ id }) => id));
       const there = states.filter((state) => !state.isGone);
-      const areas = await db.all<{ id: string; isNew: number }>(
-        `SELECT id, EXISTS (
-           SELECT 1 FROM changes
-           WHERE taskId = areas.id AND action = 'area.create' AND sent = 0
-         ) AS isNew
-         FROM areas WHERE workspaceId = ?`,
-        [this.options.workspaceId],
+      const areas = await this.compare(db, "areas", "area", areaIds, isOther);
+      const projects = await this.compare(
+        ...([db, "projects", "project", projectIds, isOther] as const),
       );
       if (isOther) {
         return {
           ...{ toServer: here.size, toDevice: there.length },
-          ...{ toDelete: 0, isOther },
-          areas: {
-            ...{ toServer: areas.length, toDevice: areaIds.length },
-            toDelete: 0,
-          },
+          ...{ toDelete: 0, isOther, areas, projects },
         };
       }
-      const onlyHere = areas.filter(({ id }) => !areaIds.includes(id));
-      const newHere = onlyHere.filter(({ isNew }) => isNew);
       const knownThere = new Set(states.map(({ id }) => id));
       return {
         toServer: [...here].filter((id) => !knownThere.has(id)).length,
         toDevice: there.filter(({ id }) => !here.has(id)).length,
         toDelete: states.filter((s) => s.isGone && here.has(s.id)).length,
-        areas: {
-          toServer: newHere.length,
-          toDevice: areaIds.filter((id) => !areas.some((a) => a.id === id))
-            .length,
-          toDelete: onlyHere.length - newHere.length,
-        },
-        isOther,
+        ...{ areas, projects, isOther },
       };
     });
+  }
+
+  private async compare(
+    db: SqlConnection,
+    table: "areas" | "projects",
+    kind: "area" | "project",
+    there: string[],
+    isOther: boolean,
+  ): Promise<Counts> {
+    const here = await db.all<{ id: string; isNew: number }>(
+      `SELECT id, EXISTS (
+         SELECT 1 FROM changes
+         WHERE taskId = ${table}.id AND action = '${kind}.create' AND sent = 0
+       ) AS isNew
+       FROM ${table} WHERE workspaceId = ?`,
+      [this.options.workspaceId],
+    );
+    if (isOther) {
+      return { toServer: here.length, toDevice: there.length, toDelete: 0 };
+    }
+    const onlyHere = here.filter(({ id }) => !there.includes(id));
+    const newHere = onlyHere.filter(({ isNew }) => isNew);
+    return {
+      toServer: newHere.length,
+      toDevice: there.filter((id) => !here.some((row) => row.id === id)).length,
+      toDelete: onlyHere.length - newHere.length,
+    };
   }
 
   /** The latest first */
   listRejected(): Promise<RejectedChange[]> {
     return this.database.use(async (db) => {
-      const rows = await db.all<LogRow & { title: string | null }>(
-        `SELECT changes.*, tasks.title AS title
+      const rows = await db.all<
+        LogRow & { title: string | null; projectName: string | null }
+      >(
+        `SELECT changes.*, tasks.title AS title, projects.name AS projectName
          FROM changes LEFT JOIN tasks ON tasks.id = changes.taskId
+           LEFT JOIN projects ON projects.id = changes.taskId
          WHERE changes.workspaceId = ? AND rejected IS NOT NULL
          ORDER BY seq DESC`,
         [this.options.workspaceId],
@@ -235,10 +303,15 @@ export class SyncStore {
         const after = JSON.parse(row.after ?? "{}");
         const texts = [after.title, after.description, after.text];
         const isArea = row.action.startsWith("area.");
+        const isProject = isAboutProject(row.action);
         const { name } = { ...JSON.parse(row.before ?? "{}"), ...after };
+        // Of a list or milestone: that alone would not say where it was
+        const projectName =
+          row.projectName ??
+          (row.action.startsWith("project.") ? (name ?? null) : null);
         return {
-          ...{ opId: row.opId, isArea },
-          title: isArea ? (name ?? null) : row.title,
+          ...{ opId: row.opId, isArea, isProject },
+          title: isArea ? (name ?? null) : isProject ? projectName : row.title,
           reason,
           text: texts.filter(Boolean).join("\n") || null,
           isOnlyHere:
@@ -269,7 +342,8 @@ export class SyncStore {
         `UPDATE changes SET before = NULL, after = NULL
          WHERE workspaceId = ? AND sent = 1 AND rejected IS NULL
            AND taskId NOT IN (SELECT id FROM tasks)
-           AND taskId NOT IN (SELECT id FROM areas)`,
+           AND taskId NOT IN (SELECT id FROM areas)
+           AND taskId NOT IN (SELECT id FROM projects)`,
         [workspaceId],
       );
     });
@@ -374,6 +448,7 @@ export class SyncStore {
 
       // First, the tasks belong into them
       const areas = await this.putAreas(db, answer.areas);
+      const projects = await this.putProjects(db, answer.projects);
       const taskIds: string[] = [];
       for (const state of answer.states) {
         const { id } = state;
@@ -385,7 +460,7 @@ export class SyncStore {
             continue;
           }
         }
-        const pending = await this.pendingOf(db, id);
+        const pending = await this.pendingOf(db, { taskId: id });
         if (await this.put(db, id, applyState(state, pending))) {
           taskIds.push(id);
         }
@@ -395,10 +470,11 @@ export class SyncStore {
         answer.states.map(({ id }) => id),
       );
       const now = this.now().toISOString();
-      if (taskIds.length || areas) await this.set(db, ADOPTED_AT, now);
+      const isAny = taskIds.length > 0 || areas || projects;
+      if (isAny) await this.set(db, ADOPTED_AT, now);
       await this.set(db, "sync.cursor", answer.cursor);
       await this.set(db, "sync.lastAt", now);
-      return { taskIds, areas };
+      return { taskIds, areas, projects };
     });
   }
 
@@ -424,16 +500,19 @@ export class SyncStore {
     return row?.taskId;
   }
 
-  /** Of a task or an area; without the id those of all areas */
+  /** Of a task, or of all areas or projects */
   private async pendingOf(
     db: SqlConnection,
-    id?: string,
+    of: { taskId: string } | keyof typeof ABOUT,
   ): Promise<SyncOperation[]> {
     const rows = await db.all<LogRow>(
       `SELECT * FROM changes
-       WHERE ${id === undefined ? "action LIKE 'area.%'" : "taskId = ?"}
+       WHERE (${typeof of === "string" ? ABOUT[of] : "taskId = ?"})
          AND workspaceId = ? AND sent = 0 ORDER BY seq`,
-      [...(id === undefined ? [] : [id]), this.options.workspaceId],
+      [
+        ...(typeof of === "string" ? [] : [of.taskId]),
+        this.options.workspaceId,
+      ],
     );
     return rows
       .map(toMessage)
@@ -520,7 +599,7 @@ export class SyncStore {
     there: AreaState[],
   ): Promise<boolean> {
     const { workspaceId, userId } = this.options;
-    const wanted = applyAreas(there, await this.pendingOf(db));
+    const wanted = applyAreas(there, await this.pendingOf(db, "areas"));
     const rows = await db.all<
       Omit<AreaState, "isShared"> & { isShared: number }
     >("SELECT id, name, parentId, isShared FROM areas WHERE workspaceId = ?", [
@@ -595,6 +674,92 @@ export class SyncStore {
     await copyBelow(null);
   }
 
+  // ---- The projects ----
+
+  /**
+   * The same for the projects. Tasks of what is gone are in no list; the
+   * server sends them again if they are somewhere else now.
+   */
+  private async putProjects(
+    db: SqlConnection,
+    there: ProjectState[],
+  ): Promise<boolean> {
+    const pending = await this.pendingOf(db, "projects");
+    const wanted = applyProjects(there, pending);
+    const here = new Map(
+      (await readProjects(db, this.options.workspaceId)).map((project) => [
+        project.id,
+        project,
+      ]),
+    );
+    let isChanged = false;
+    for (const project of wanted) {
+      const known = here.get(project.id);
+      here.delete(project.id);
+      if (known && contentOf(known) === contentOf(project)) continue;
+      await writeProject(db, this.options, project, this.now());
+      isChanged = true;
+    }
+    for (const id of here.keys()) {
+      isChanged = true;
+      await removeProject(db, id);
+    }
+    return isChanged;
+  }
+
+  /**
+   * Under new ids, to be sent as new ones. Returns what to do once the tasks
+   * have theirs: which waits for which.
+   */
+  private async copyProjects(db: SqlConnection) {
+    const { workspaceId, newId } = this.options;
+    const links: {
+      projectId: string;
+      dependencies: Project["dependencies"];
+    }[] = [];
+    for (const old of await readProjects(db, workspaceId)) {
+      const { ownerId: _, updatedAt: __, id: oldId, ...project } = old;
+      const listIds = new Map(
+        [old.inboxListId, ...old.lists.map(({ id }) => id)].map((id) => [
+          ...([id, newId()] as const),
+        ]),
+      );
+      const copy: Project = {
+        ...project,
+        id: newId(),
+        inboxListId: listIds.get(old.inboxListId)!,
+        lists: old.lists.map((l) => ({ ...l, id: listIds.get(l.id)! })),
+        milestones: old.milestones.map((m) => ({ ...m, id: newId() })),
+        baselines: old.baselines.map((b) => ({ ...b, id: newId() })),
+        dependencies: [],
+      };
+      await writeProject(db, this.options, copy, this.now());
+      for (const [from, to] of listIds) {
+        await db.run("UPDATE tasks SET listId = ? WHERE listId = ?", [
+          ...[to, from],
+        ]);
+      }
+      await removeProject(db, oldId);
+      const { id, lists, milestones, baselines, dependencies, ...fields } =
+        copy;
+      const { createdAt, ...after } = fields;
+      const log = (action: SyncOperation["action"], entry: object) =>
+        this.log(db, id, action, createdAt, entry);
+      await log("project.create", after);
+      for (const { id: listId, ...list } of lists) {
+        await log("list.create", { listId, ...list });
+      }
+      for (const { id: milestoneId, ...milestone } of milestones) {
+        await log("milestone.create", { milestoneId, ...milestone });
+      }
+      for (const { id: baselineId, ...baseline } of baselines) {
+        await log("baseline.create", { baselineId, ...baseline });
+      }
+      links.push({ projectId: id, dependencies: old.dependencies });
+    }
+    return links;
+  }
+
   // ---- The tasks ----
 
   private async read(db: SqlConnection, id: string): Promise<TaskState | null> {
@@ -639,9 +804,12 @@ export class SyncStore {
     // An area we don't know: the task without it, rather than none at all
     const { areaId } = task.fields;
     const [area] = await db.all("SELECT 1 FROM areas WHERE id = ?", [areaId]);
+    const { listId } = task.fields;
+    const [list] = await db.all("SELECT 1 FROM lists WHERE id = ?", [listId]);
     const { names, values } = columnsOf({
       ...task.fields,
       areaId: area ? areaId : null,
+      ...(!list && { listId: null, position: null }),
     });
     const row = {
       ...Object.fromEntries(names.map((name, i) => [name, values[i]])),
@@ -698,6 +866,8 @@ export class SyncStore {
       [workspaceId],
     );
     await this.copyAreas(db);
+    const links = await this.copyProjects(db);
+    const newIds = new Map<string, string>();
     const tasks = await db.all<{ id: string }>(
       "SELECT id FROM tasks WHERE workspaceId = ? ORDER BY createdAt, rowid",
       [workspaceId],
@@ -705,6 +875,7 @@ export class SyncStore {
     for (const { id: old } of tasks) {
       const task = (await this.read(db, old))!;
       const id = newId();
+      newIds.set(old, id);
       await db.run("DELETE FROM tasks WHERE id = ?", [old]);
       await this.put(db, id, {
         ...task,
@@ -717,6 +888,22 @@ export class SyncStore {
         [id, old, workspaceId],
       );
       await this.sendAgain(db, id);
+    }
+    for (const { projectId, dependencies } of links) {
+      for (const dependency of dependencies) {
+        const blockedId = newIds.get(dependency.blockedId);
+        const blockerId = newIds.get(dependency.blockerId);
+        if (!blockedId || !blockerId) continue;
+        await db.run(
+          `INSERT INTO dependencies
+             (workspaceId, projectId, blockedId, blockerId)
+           VALUES (?, ?, ?, ?)`,
+          [workspaceId, projectId, blockedId, blockerId],
+        );
+        await this.log(db, projectId, "dependency.create", this.now(), {
+          ...{ blockedId, blockerId },
+        });
+      }
     }
   }
 
@@ -750,6 +937,30 @@ export class SyncStore {
         ));
   }
 }
+
+/** To tell whether anything is different; the order of these has no meaning */
+const contentOf = (project: ProjectState) => {
+  const sorted = <T>(items: T[], keyOf: (item: T) => string) =>
+    [...items].sort((a, b) => (keyOf(a) < keyOf(b) ? -1 : 1));
+  const byId = ({ id }: { id: string }) => id;
+  const { lists, milestones, dependencies, baselines } = project;
+  return JSON.stringify([
+    ...[project.name, project.description, project.weeklyMinutes],
+    ...[project.startDate, project.dueDate, project.inboxListId],
+    ...[project.completedAt, project.cancelledAt],
+    sorted(lists, byId).map((l) => [
+      ...[l.id, l.name, l.startDate, l.dueDate, l.color, l.storeStatus],
+      l.position,
+    ]),
+    sorted(milestones, byId).map((m) => [m.id, m.title, m.date, m.status]),
+    sorted(
+      dependencies.map((d) => `${d.blockedId} ${d.blockerId}`),
+      (link) => link,
+    ),
+    // Never changed once they are there
+    sorted(baselines, byId).map(byId),
+  ]);
+};
 
 function refusalOf(operation: unknown): Rejected | null {
   try {

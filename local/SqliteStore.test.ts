@@ -328,6 +328,29 @@ describe("migrations", () => {
     );
   });
 
+  // As version 5 wrote it
+  it("still reads a database of version 5", async () => {
+    const database = memoryDatabase();
+    await migrate(database, {
+      backup: noBackup,
+      migrations: MIGRATIONS.slice(0, 5),
+    });
+    const at = "2026-12-25T10:00:00.000Z";
+    await database.use((db) =>
+      db.exec(`INSERT INTO tasks VALUES
+        ('old', 'local', 'me', 'Alt', NULL, 50, 50, NULL, 30, 'WAITING', 'OPEN',
+         'OPEN', 'OPEN', NULL, '${at}', '${at}', NULL, NULL, NULL,
+         '2026-12-28', 10, 'Anna', '2026-12-30')`),
+    );
+    await migrate(database, { backup: async () => {} });
+    const store = new SqliteStore(database, { workspaceId: "local" });
+    expect((await store.loadTask("me", "old"))!.fields).toMatchObject({
+      ...{ plannedWeek: "2026-12-28", waitingFor: "Anna" },
+      ...{ listId: null, position: null },
+    });
+    expect(await store.listProjects("me")).toEqual([]);
+  });
+
   const next = [...MIGRATIONS, "CREATE TABLE added (id TEXT)"];
 
   it("copies an existing database before changing it", async () => {

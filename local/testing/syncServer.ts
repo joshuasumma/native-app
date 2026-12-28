@@ -1,17 +1,25 @@
 import {
   AreaChange,
+  byPosition,
   Change,
+  changeProject,
   changeSubtasks,
   ChangeTimes,
   correctClock,
   hasToStartOver,
   isAreaOperation,
+  isProjectOperation,
+  keysAfter,
+  listIdsOf,
   mergeAreaOperation,
   mergeOperation,
+  mergeProjectOperation,
   NEW_TASK,
   parseOperation,
   parseSyncRequest,
+  ProjectChange,
   ServerArea,
+  ServerProject,
   SYNC_VERSION,
   SyncResult,
   TaskFields,
@@ -26,6 +34,7 @@ import { Fetch, OpenSignal } from "../SyncService";
 export class TestServer {
   readonly tasks = new Map<string, TaskState | "gone">();
   areas: ServerArea[] = [];
+  projects: ServerProject[] = [];
   // Tasks of somebody else on this server
   readonly foreign = new Set<string>();
   readonly requests: { url: string; token?: string; message: any }[] = [];
@@ -177,6 +186,61 @@ export class TestServer {
     this.tell();
   }
 
+  /** From the browser */
+  changeProjects(changes: ProjectChange[]) {
+    for (const change of changes) {
+      const { projectId: id, at = this.now() } = change;
+      const project = this.projects.find((p) => p.id === id);
+      const place = (task: TaskState, listId: string | null, position = null) =>
+        this.put(task.id, {
+          ...task,
+          fields: { ...task.fields, listId, position },
+        });
+      const inList = (listId: string) =>
+        this.open
+          .filter(({ fields }) => fields.listId === listId)
+          .map((task) => ({ ...task, position: task.fields.position }))
+          .sort(byPosition);
+      if (change.action === "project.create") {
+        const nothing = { lists: [], milestones: [], dependencies: [] };
+        this.projects.push({
+          ...{ ...change.after, ...nothing, baselines: [], id, createdAt: at },
+          ...{ role: "OWNER", isShared: false, changedAt: { [id]: at } },
+        });
+      } else if (change.action === "project.delete") {
+        listIdsOf(project!)
+          .flatMap(inList)
+          .forEach((task) => place(this.task(task.id), null));
+        this.projects = this.projects.filter((p) => p.id !== id);
+      } else {
+        if (change.action === "list.delete") {
+          const { inboxListId } = project!;
+          const there = inList(inboxListId).map(({ position }) => position);
+          const moved = inList(change.listId);
+          const keys = keysAfter(there, moved.length) as any[];
+          moved.forEach((task, i) =>
+            place(this.task(task.id), inboxListId, keys[i]),
+          );
+        }
+        const changed =
+          "listId" in change
+            ? change.listId
+            : "milestoneId" in change
+              ? change.milestoneId
+              : id;
+        this.projects = this.projects.map((p) =>
+          p.id === id
+            ? {
+                ...changeProject(p, change),
+                changedAt: { ...p.changedAt, [changed]: at },
+              }
+            : p,
+        );
+      }
+      this.tell();
+    }
+  }
+
   /** From the browser or an assistant */
   change(changes: Change[]) {
     for (const change of changes) {
@@ -263,6 +327,7 @@ export class TestServer {
         return !task || task === "gone" ? { id, gone: true } : task;
       }),
       areas: this.areas,
+      projects: this.projects,
       cursor: String(more ? page.at(-1)![1] : this.count),
       more,
     };
@@ -275,6 +340,19 @@ export class TestServer {
       const result = mergeAreaOperation(this.areas, operation);
       if ("rejected" in result) return { opId, rejected: result.rejected };
       this.changeAreas(result.changes);
+      return { opId, rejected: null };
+    }
+    if (isProjectOperation(operation)) {
+      const project = this.projects.find((p) => p.id === operation.projectId);
+      const lists: (string | null)[] = project ? listIdsOf(project) : [];
+      const inIt = this.open.filter((t) => lists.includes(t.fields.listId));
+      const result = mergeProjectOperation(
+        project ?? null,
+        new Set(inIt.map((task) => task.id)),
+        operation,
+      );
+      if ("rejected" in result) return { opId, rejected: result.rejected };
+      this.changeProjects(result.changes);
       return { opId, rejected: null };
     }
     const { taskId: id } = operation;
@@ -292,6 +370,7 @@ export class TestServer {
       {
         ...{ device: "Handy", timeZone: "UTC" },
         areaIds: new Set(this.areas.map((area) => area.id)),
+        listIds: new Set(this.projects.flatMap(listIdsOf)),
       },
     );
     if ("rejected" in result) return { opId, rejected: result.rejected };

@@ -66,6 +66,20 @@ async function fill(ask: (e: string, p?: unknown) => Promise<any>) {
   await ask("createTaskAccess", {
     ...{ id: open.id, role: "PRIVATE", groupId: sub.id },
   });
+  const project = await ask("createQuickProject", { name: "Umzug" });
+  const { id: projectId } = project;
+  const list = await ask("createCollectionInProject", { projectId });
+  await ask("updateCollectionInProject", {
+    projectId,
+    updateCollectionData: {
+      ...{ id: list.id, name: "Packen", dueDate: "2027-01-08T00:00:00.000Z" },
+    },
+  });
+  await ask("createProjectMilestone", {
+    ...{ projectId, title: "Schlüssel", date: "2027-01-08T00:00:00.000Z" },
+  });
+  await ask("addTaskToProject", { projectId, taskId: open.id });
+  await ask("keepProjectPlan", { projectId });
   const done = await ask("createTask", { noteData: { title: "fertig" } });
   await ask("finishTask", { id: done.id });
   const gone = await ask("createTask", { noteData: { title: "weg" } });
@@ -85,6 +99,10 @@ describe("export and import", () => {
     expect(data.tasks).toHaveLength(3);
     expect(data.areas.map(({ name }) => name)).toEqual(["Verein", "Kasse"]);
     expect(data.tasks[0].areaId).toBe(data.areas[1].id);
+    expect(data.projects).toMatchObject([
+      { name: "Umzug", lists: [{ name: "Packen" }], baselines: [{}] },
+    ]);
+    expect(data.tasks[0].listId).toBe(data.projects[0].inboxListId);
     // Whatever their order
     const reversed = { ...read, areas: [...read.areas].reverse() };
     await (await emptyStore()).importData(reversed);

@@ -102,6 +102,69 @@ export const MIGRATIONS: readonly string[] = [
   ALTER TABLE tasks ADD COLUMN waitingFor TEXT;
   ALTER TABLE tasks ADD COLUMN followUpAt TEXT;
   `,
+  `
+  -- In the log the entries of a project (project.*, list.*, milestone.*,
+  -- dependency.*, baseline.*) have its id in taskId
+  CREATE TABLE projects (
+    id TEXT PRIMARY KEY,
+    workspaceId TEXT NOT NULL,
+    ownerId TEXT NOT NULL,
+    name TEXT NOT NULL,
+    description TEXT,
+    startDate TEXT,
+    dueDate TEXT,
+    completedAt TEXT,
+    cancelledAt TEXT,
+    weeklyMinutes INTEGER,
+    createdAt TEXT NOT NULL,
+    updatedAt TEXT NOT NULL
+  );
+  -- One of them is the inbox. Position: a sort key, see daex-core
+  CREATE TABLE lists (
+    id TEXT PRIMARY KEY,
+    workspaceId TEXT NOT NULL,
+    projectId TEXT NOT NULL REFERENCES projects (id) ON DELETE CASCADE,
+    isInbox INTEGER NOT NULL,
+    name TEXT NOT NULL,
+    startDate TEXT,
+    dueDate TEXT,
+    color TEXT,
+    storeStatus TEXT NOT NULL,
+    position TEXT NOT NULL
+  );
+  CREATE INDEX lists_project ON lists (projectId);
+  CREATE TABLE milestones (
+    id TEXT PRIMARY KEY,
+    workspaceId TEXT NOT NULL,
+    projectId TEXT NOT NULL REFERENCES projects (id) ON DELETE CASCADE,
+    title TEXT NOT NULL,
+    date TEXT NOT NULL,
+    status TEXT NOT NULL
+  );
+  CREATE INDEX milestones_project ON milestones (projectId);
+  -- Without references to the tasks: the sync may bring these later
+  CREATE TABLE dependencies (
+    workspaceId TEXT NOT NULL,
+    projectId TEXT NOT NULL REFERENCES projects (id) ON DELETE CASCADE,
+    blockedId TEXT NOT NULL,
+    blockerId TEXT NOT NULL,
+    UNIQUE (projectId, blockedId, blockerId)
+  );
+  CREATE INDEX dependencies_blocker ON dependencies (blockerId);
+  CREATE TABLE baselines (
+    id TEXT PRIMARY KEY,
+    workspaceId TEXT NOT NULL,
+    projectId TEXT NOT NULL REFERENCES projects (id) ON DELETE CASCADE,
+    createdAt TEXT NOT NULL,
+    -- The rest as JSON: written once, read as a whole
+    data TEXT NOT NULL
+  );
+  CREATE INDEX baselines_project ON baselines (projectId);
+  ALTER TABLE tasks ADD COLUMN listId TEXT
+    REFERENCES lists (id) ON DELETE SET NULL;
+  ALTER TABLE tasks ADD COLUMN position TEXT;
+  CREATE INDEX tasks_list ON tasks (listId);
+  `,
 ];
 
 export interface MigrateOptions {

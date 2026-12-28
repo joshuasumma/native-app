@@ -13,6 +13,8 @@ import {
   finishTask,
   invalid,
   isProtocolEvent,
+  keysAfter,
+  listIdsOf,
   LoadedTask,
   loadWeek,
   NewTask,
@@ -22,6 +24,7 @@ import {
   renameArea,
   RequestOf,
   restoreTask,
+  storeStatusOf,
   TaskFields,
   updateSubtask,
   updateTask,
@@ -32,6 +35,7 @@ import {
   SubtaskRecord,
   TaskRecord,
 } from "./SqliteStore";
+import { ProjectHandlers, projectHandlers } from "./projectHandlers";
 
 /**
  * Answers the interface's messages on the device, as the server does over the
@@ -46,7 +50,6 @@ const PAGE_SIZE = 50;
 
 /** Parts of DAEX that are not on the device yet: nothing to show */
 const EMPTY_READS = new Map<string, unknown>([
-  ["getProjects", []],
   ["getProjectTasks", []],
   ["getCollections", []],
   ["getScheduleItems", []],
@@ -79,7 +82,8 @@ const toSeconds = (minutes: number | null) =>
 const toTask = ({ id, ownerId, fields, createdAt, updatedAt }: TaskRecord) => {
   const { timeEffortMinutes, remainingEffortMinutes, dueDate, ...others } =
     fields;
-  const { areaId: _, ...rest } = others;
+  // Told by its access and by the lists of the projects
+  const { areaId: _, listId: __, position: ___, ...rest } = others;
   return {
     ...rest,
     id,
@@ -128,8 +132,15 @@ const toArea = ({ createdAt, updatedAt, ...area }: AreaRecord) => ({
   updatedAt: updatedAt.toISOString(),
 });
 
-const toListedTask = (record: TaskRecord, areas: AreaRecord[]) => ({
+type Blockers = Map<string, { id: string; title: string }[]>;
+
+const toListedTask = (
+  record: TaskRecord,
+  areas: AreaRecord[],
+  blockers: Blockers,
+) => ({
   ...toTask(record),
+  blockedBy: blockers.get(record.id) ?? [],
   NoteAccess: [toAccess(record, areas)].filter((access) => access !== null),
   NoteScheduling: [],
 });
@@ -189,7 +200,6 @@ const toFields = ({
 /** The area to put a new task in. Everything else the options can say is sharing */
 const areaIn = (
   options: RequestOf<"createTask">["accessOptions"],
-  ...places: (string | undefined)[]
 ): string | null => {
   const accessors = [
     ...(options?.accessForGroups ?? []),
@@ -199,8 +209,8 @@ const areaIn = (
     options?.accessForUsers?.length ||
     accessors.length > 1 ||
     accessors.some(({ accessorRole }) => accessorRole !== "PRIVATE");
-  if (isShared || places.some(Boolean)) {
-    throw new Unavailable("Sharing and lists are not available locally yet");
+  if (isShared) {
+    throw new Unavailable("Sharing is not available locally yet");
   }
   return accessors[0]?.accessorId ?? null;
 };
@@ -221,16 +231,41 @@ export class LocalGateway {
   private readonly newId: () => string;
   private readonly now: () => Date;
   private readonly onCommit: () => void;
+  private readonly handlers: Handlers;
+  private last: Promise<unknown> = Promise.resolve();
 
   constructor(options: GatewayOptions) {
     this.store = options.store;
     this.newId = options.newId;
     this.now = options.now ?? (() => new Date());
     this.onCommit = options.onCommit ?? (() => {});
+    const { store, actor, newId, now, onCommit } = this;
+    this.handlers = {
+      ...this.ownHandlers,
+      ...projectHandlers({
+        ...{ store, actor, newId, now, onCommit },
+        load: (id) => this.load(id),
+        commit: (changes) => this.commit(changes),
+      }),
+    };
   }
 
   /** `event` and `payload` come from the WebView: assume nothing about them */
-  async handle(event: unknown, payload: unknown): Promise<GatewayAnswer> {
+  /**
+   * One after the other: a request reads before it writes, and two at once
+   * would give two new lists the same place.
+   */
+  handle(event: unknown, payload: unknown): Promise<GatewayAnswer> {
+    const answer = this.last.then(() => this.answer(event, payload));
+    this.last = answer;
+    return answer;
+  }
+
+  /** Never rejects */
+  private async answer(
+    event: unknown,
+    payload: unknown,
+  ): Promise<GatewayAnswer> {
     try {
       if (typeof event === "string" && EMPTY_READS.has(event)) {
         return { ok: true, data: EMPTY_READS.get(event) };
@@ -257,11 +292,12 @@ export class LocalGateway {
     }
   }
 
-  private readonly handlers: Handlers = {
+  private readonly ownHandlers: Omit<Handlers, keyof ProjectHandlers> = {
     getTasks: async () => {
       const areas = await this.areas();
       const tasks = await this.store.listTasks(LOCAL_USER_ID);
-      return tasks.map((task) => toListedTask(task, areas));
+      const blockers = await this.store.listBlockers();
+      return tasks.map((task) => toListedTask(task, areas, blockers));
     },
 
     getTask: async ({ id }) => ({
@@ -288,11 +324,15 @@ export class LocalGateway {
 
     createTasks: async (request) => {
       const { notesData, accessOptions, collectionId, projectId } = request;
-      const areaId = await this.checked(
-        areaIn(accessOptions, collectionId, projectId),
+      const areaId = await this.checked(areaIn(accessOptions));
+      const places = await this.placesIn(
+        { projectId, listId: collectionId },
+        notesData.length,
       );
       const ids = await this.create(
-        notesData.map((data) => ({ title: "", ...toFields(data), areaId })),
+        notesData.map((data, i) => ({
+          ...{ title: "", ...toFields(data), areaId, ...places[i] },
+        })),
       );
       return Promise.all(ids.map((id) => this.listed(id)));
     },
@@ -404,6 +444,30 @@ export class LocalGateway {
     },
   };
 
+  /** At the end of a list, or of a project's inbox; nothing if neither */
+  private async placesIn(
+    { projectId, listId }: { projectId?: string; listId?: string },
+    count: number,
+  ): Promise<Partial<TaskFields>[]> {
+    if (!projectId && !listId) return [];
+    const projects = await this.store.listProjects(LOCAL_USER_ID);
+    const project = projects.find((candidate) =>
+      listId
+        ? listIdsOf(candidate).includes(listId)
+        : candidate.id === projectId,
+    );
+    if (!project) throw notFound(listId ? "List" : "Project");
+    const id = listId ?? project.inboxListId;
+    const tasks = await this.store.listInProjects(LOCAL_USER_ID, project.id);
+    const there = tasks.filter(({ fields }) => fields.listId === id);
+    return keysAfter(
+      there.map(({ fields }) => fields.position),
+      count,
+    ).map((position) => ({
+      ...{ listId: id, position, storeStatus: storeStatusOf(project, id) },
+    }));
+  }
+
   private areas() {
     return this.store.listAreaRecords(LOCAL_USER_ID);
   }
@@ -451,7 +515,11 @@ export class LocalGateway {
   }
 
   private async listed(id: string) {
-    return toListedTask(await this.open(id), await this.areas());
+    return toListedTask(
+      await this.open(id),
+      await this.areas(),
+      await this.store.listBlockers(),
+    );
   }
 
   private async commit(changes: Change[]) {
@@ -470,8 +538,11 @@ export class LocalGateway {
     const record = (await this.store.findTask(LOCAL_USER_ID, id))!;
     return {
       finishedTaskId: id,
-      // The lists it was in: none yet
-      archivedTask: { ...toArchivedSummary(record), collections: [] },
+      // The lists it was in
+      archivedTask: {
+        ...toArchivedSummary(record),
+        collections: record.fields.listId ? [record.fields.listId] : [],
+      },
     };
   }
 }

@@ -250,7 +250,11 @@ export class SyncService {
         })),
       );
       if (!answer.more) {
-        return { tasks, areaIds: answer.areas.map(({ id }) => id) };
+        return {
+          tasks,
+          areaIds: answer.areas.map(({ id }) => id),
+          projectIds: answer.projects.map(({ id }) => id),
+        };
       }
       cursor = answer.cursor;
     }
@@ -363,7 +367,8 @@ export class SyncService {
       }
       const adopted = await store.adopt(token, answer);
       this.cursor = answer.cursor;
-      const isAny = adopted.taskIds.length > 0 || adopted.areas;
+      const isAny =
+        adopted.taskIds.length > 0 || adopted.areas || adopted.projects;
       if (isAny && !this.stopped) onAdopted?.(adopted);
       if (!answer.more && !batch.more) {
         this.listen({ server, token });

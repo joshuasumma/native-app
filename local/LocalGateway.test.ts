@@ -137,6 +137,98 @@ describe("LocalGateway", () => {
     expect(await ask("deleteArea", { id: club.id })).toEqual({
       ids: [board.id, club.id],
     });
+
+    const project = await ask("createQuickProject", { name: "Umzug" });
+    const { id: projectId, inboxCollectionId: inbox } = project;
+    const [one, two] = await Promise.all(
+      [1, 2].map(() => ask("createCollectionInProject", { projectId })),
+    );
+    expect(one.positionInProject < two.positionInProject).toBe(true);
+    await ask("updateColumnPositionsInProject", {
+      projectId,
+      updatedColumns: [{ collectionId: two.id, positionInProject: "Zz" }],
+    });
+    const [pack, pay, drive] = await ask("createTasks", {
+      notesData: ["Packen", "Zahlen", "Fahren"].map((title) => ({ title })),
+      projectId,
+    });
+    await ask("updateTask", {
+      ...{ id: pack.id, data: { id: pack.id, timeEffort: 3600 } },
+    });
+    await ask("updateCollectionInProject", {
+      projectId,
+      updateCollectionData: { id: one.id, storeStatus: "STOREAWAY" },
+    });
+    // Before the others, and into the list that is hidden
+    const moves = await ask("updateNotePositionsInProject", {
+      projectId,
+      updatedNotes: [
+        { taskId: drive.id, position: "Zz", fromCollectionId: inbox },
+        {
+          ...{ taskId: pay.id, position: "a0", fromCollectionId: inbox },
+          toCollectionId: one.id,
+        },
+      ],
+    });
+    expect(moves.data[1]).toMatchObject({ storeStatus: "STOREAWAY" });
+    await ask("addTaskToProject", { taskId: task.id, projectId });
+    const inProject = await ask("getProject", { projectId });
+    expect(inProject.Collections.map((c: any) => c.id)).toEqual([
+      ...[two.id, one.id],
+    ]);
+    expect(
+      inProject.inboxCollection.notes.map((note: any) => note.noteId),
+    ).toEqual([drive.id, pack.id, task.id]);
+    await ask("removeTaskFromProject", {
+      ...{ taskId: task.id, projectId, collectionId: inbox },
+    });
+
+    await ask("updateProject", {
+      ...{ projectId, updateProjectData: { id: projectId, weeklyMinutes: 60 } },
+    });
+    const link = { projectId, blockedId: drive.id, blockerId: pack.id };
+    expect(await ask("addTaskDependency", link)).toMatchObject({
+      ...{ basis: "hours", chain: [pack.id, drive.id] },
+    });
+    const [listed] = (await ask("getTasks")).filter(
+      (t: any) => t.id === drive.id,
+    );
+    expect(listed.blockedBy).toEqual([{ id: pack.id, title: "Packen" }]);
+    await ask("keepProjectPlan", { projectId });
+    await expect(ask("keepProjectPlan", { projectId })).rejects.toThrow("why");
+    const finished = await ask("finishTask", { id: pack.id });
+    expect(finished.archivedTask.collections).toEqual([inbox]);
+    expect(await ask("getProjectPlan", { projectId })).toMatchObject({
+      ...{ openCount: 2, doneCount: 1, sinceBaseline: { tasksAdded: 0 } },
+    });
+    await ask("removeTaskDependency", link);
+
+    const date = "2027-01-08T00:00:00.000Z";
+    const { milestone } = await ask("createProjectMilestone", {
+      ...{ projectId, title: "Schlüssel", date },
+    });
+    const about = { projectId, id: milestone.id };
+    await ask("updateProjectMilestone", { ...about, status: "FINISHED" });
+    await ask("deleteProjectMilestone", about);
+    await ask("deleteCollectionInProject", {
+      ...{ projectId, collectionId: one.id },
+    });
+    const status = "completed";
+    expect(await ask("updateProjectStatus", { projectId, status })).toEqual({
+      ...{ projectId, completedAt: expect.any(String), cancelledAt: null },
+    });
+    expect(await ask("getProjects")).toMatchObject([
+      { finishedNotes: 1, unfinishedNotes: 2, milestones: [] },
+    ]);
+
+    const made = await ask("convertTaskToProject", { id: task.id });
+    expect(await ask("getProject", { projectId: made.id })).toMatchObject({
+      ...{ name: "Eins", description: "Text" },
+      // Its subtask was done
+      ...{ finishedNotes: 1, unfinishedNotes: 1 },
+    });
+    expect(await ask("deleteProject", { projectId })).toBe(projectId);
+    expect(await ask("getProjects")).toHaveLength(1);
     expect([...covered].sort()).toEqual(Object.keys(PROTOCOL).sort());
   });
 
@@ -159,7 +251,7 @@ describe("LocalGateway", () => {
     "toString",
     "__proto__",
     "constructor",
-    "createQuickProject",
+    "createTaskAccessInvitation",
     "startNoteTimer",
     undefined,
     7,
@@ -173,26 +265,26 @@ describe("LocalGateway", () => {
 
   it("shows nothing of what is not on the device", async () => {
     const { gateway } = await setup();
-    expect(await gateway.handle("getProjects", { groupId: "g" })).toEqual({
+    expect(await gateway.handle("getProjectTasks", { projectId: "p" })).toEqual({
       ok: true,
       data: [],
     });
   });
 
-  it("shares nothing and files nothing into lists", async () => {
+  it("shares nothing and files nothing into unknown lists", async () => {
     const { gateway, ask } = await setup();
-    for (const payload of [
-      { notesData: [{ title: "A" }], collectionId: "c" },
-      {
-        notesData: [{ title: "A" }],
-        accessOptions: {
-          accessForOrganization: { accessorId: "o", accessorRole: "EDITOR" },
-        },
-      },
-    ]) {
-      expect(await gateway.handle("createTasks", payload)).toMatchObject({
-        code: "UNAVAILABLE",
-      });
+    const notesData = [{ title: "A" }];
+    const accessOptions = {
+      accessForOrganization: { accessorId: "o", accessorRole: "EDITOR" },
+    };
+    for (const [more, code] of [
+      [{ collectionId: "c" }, "NOT_FOUND"],
+      [{ projectId: "p" }, "NOT_FOUND"],
+      [{ accessOptions }, "UNAVAILABLE"],
+    ] as const) {
+      expect(
+        await gateway.handle("createTasks", { notesData, ...more }),
+      ).toMatchObject({ code });
     }
     expect(await ask("getTasks")).toEqual([]);
   });

@@ -1,6 +1,9 @@
 /// <reference types="node" />
 import { randomUUID } from "node:crypto";
 import {
+  updateProject,
+  deleteProject,
+  createList,
   createTasks,
   finishTask,
   parseExport,
@@ -250,6 +253,7 @@ describe("SyncService", () => {
       results: [],
       states: [],
       areas: [],
+      projects: [],
       more: false,
     };
     await expect(
@@ -277,6 +281,7 @@ describe("SyncService", () => {
     expect(await prepare()).toEqual({
       ...{ toServer: 2, toDevice: 1, toDelete: 1, isOther: false },
       areas: { toServer: 0, toDevice: 0, toDelete: 0 },
+      projects: { toServer: 0, toDevice: 0, toDelete: 0 },
       ...{ server: URL, email: "ich@example.org" },
     });
     expect(requests.at(-1)!.message.operations).toEqual([]);
@@ -818,6 +823,176 @@ describe("SyncService", () => {
       const [task] = await ask("getTasks");
       expect(server.task(task.id).fields.areaId).toBe(byName("Vorstand").id);
       expect(await sync.status()).toMatchObject({ waiting: 0, rejected: 0 });
+    });
+  });
+
+  describe("projects", () => {
+    /** On the phone, with a list and two tasks in it, B waits for A */
+    const withProject = async (isConnected = true) => {
+      const made = await newPhone();
+      const { ask, sync } = made;
+      const { id: projectId, inboxCollectionId: inbox } = await ask(
+        "createQuickProject",
+        { name: "Umzug" },
+      );
+      const { id: list } = await ask("createCollectionInProject", {
+        projectId,
+      });
+      const update = (data: object) =>
+        ask("updateCollectionInProject", {
+          ...{ projectId, updateCollectionData: { id: list, ...data } },
+        });
+      await update({ name: "Packen" });
+      const [a, b] = (
+        await ask("createTasks", {
+          notesData: [{ title: "A" }, { title: "B" }],
+          collectionId: list,
+        })
+      ).map((task: any) => task.id as string);
+      const link = { projectId, blockedId: b, blockerId: a };
+      await ask("addTaskDependency", link);
+      if (isConnected) await made.connect();
+      const project = async () => (await ask("getProjects"))[0];
+      const notesOf = async () => {
+        const { Collections, inboxCollection } = await project();
+        return [inboxCollection, ...Collections].map((c: any) =>
+          c.notes.map((note: any) => note.noteId),
+        );
+      };
+      const there = () => server.projects[0];
+      const isDone = async () => {
+        await sync.syncNow();
+        expect(await sync.status()).toMatchObject({ waiting: 0, rejected: 0 });
+      };
+      return {
+        ...{ ...made, projectId, inbox, list, a, b, link, update },
+        ...{ project, notesOf, there, isDone },
+      };
+    };
+
+    it("go to the server with everything in them", async () => {
+      const { ask, projectId, inbox, list, a, b, ...more } =
+        await withProject();
+      const { there, isDone } = more;
+      expect(there()).toMatchObject({
+        ...{ id: projectId, name: "Umzug", inboxListId: inbox },
+        lists: [{ id: list, name: "Packen" }],
+        dependencies: [{ blockedId: b, blockerId: a }],
+      });
+      expect(server.task(b).fields).toMatchObject({
+        ...{ listId: list, position: "a1", storeStatus: "COLLECTED" },
+      });
+      const date = "2027-01-08T00:00:00.000Z";
+      const { milestone } = await ask("createProjectMilestone", {
+        ...{ projectId, title: "Schlüssel", date },
+      });
+      const status = "FINISHED";
+      await ask("updateProjectMilestone", {
+        ...{ projectId, id: milestone.id, status },
+      });
+      const updateProjectData = { id: projectId, weeklyMinutes: 120 };
+      await ask("updateProject", { projectId, updateProjectData });
+      await ask("keepProjectPlan", { projectId });
+      await isDone();
+      expect(there()).toMatchObject({
+        ...{ weeklyMinutes: 120, baselines: [{ taskCount: 2 }] },
+        milestones: [{ title: "Schlüssel", status, date: new Date(date) }],
+      });
+    });
+
+    it("come from the server, and what is done on both sides", async () => {
+      const { ask, update, project, notesOf, there, ...ids } =
+        await withProject();
+      const { projectId, inbox, list, a, b, sync, isDone } = ids;
+      server.changeProjects([
+        ...updateProject(there(), { name: "Umzug 2027" }),
+        ...createList(there(), { name: "Fahren" }, () => "move"),
+      ]);
+      const place = { listId: "move", position: "a0" };
+      server.change(updateTask(open(server, b), place));
+      await update({ color: "#fff" });
+      await ask("updateNotePositionsInProject", {
+        projectId,
+        updatedNotes: [
+          ...[{ taskId: a, position: "a0", fromCollectionId: list }],
+        ].map((note) => ({ ...note, toCollectionId: inbox })),
+      });
+      await isDone();
+      expect(await project()).toMatchObject({
+        name: "Umzug 2027",
+        Collections: [
+          { name: "Packen", color: "#fff" },
+          { id: "move", name: "Fahren" },
+        ],
+      });
+      expect(await notesOf()).toEqual([[a], [], [b]]);
+      expect(server.task(a).fields.listId).toBe(inbox);
+
+      // Gone there: the tasks stay
+      server.changeProjects(deleteProject(there()));
+      await sync.syncNow();
+      expect(await ask("getProjects")).toEqual([]);
+      expect(await ask("getTasks")).toHaveLength(2);
+    });
+
+    it("empty a deleted list into the inbox on both sides", async () => {
+      const { ask, projectId, list, a, b, inbox, ...more } =
+        await withProject();
+      server.change(
+        createTasks([{ title: "C", listId: list, position: "a5" }], () => "c"),
+      );
+      await ask("deleteCollectionInProject", {
+        ...{ projectId, collectionId: list },
+      });
+      expect(await more.notesOf()).toEqual([[a, b]]);
+      await more.isDone();
+      expect(await more.notesOf()).toEqual([[a, b, "c"]]);
+      expect(server.task("c").fields.listId).toBe(inbox);
+    });
+
+    it("refuse the second half of a circle", async () => {
+      const { ask, projectId, a, b, link, sync, there } = await withProject();
+      await ask("removeTaskDependency", link);
+      await sync.syncNow();
+      server.changeProjects([
+        { action: "dependency.create", projectId, blockedId: b, blockerId: a },
+      ]);
+      await ask("addTaskDependency", {
+        ...{ projectId, blockedId: a, blockerId: b },
+      });
+      await sync.syncNow();
+      expect(await sync.listRejected()).toMatchObject([
+        { isProject: true, title: "Umzug", reason: "CONFLICT" },
+      ]);
+      expect(there().dependencies).toEqual([{ blockedId: b, blockerId: a }]);
+      const plan = await ask("getProjectPlan", { projectId });
+      expect(plan.dependencies).toEqual([{ blockedId: b, blockerId: a }]);
+    });
+
+    it("are copied to another account", async () => {
+      const { sync, connect, ask, projectId, project, ...more } =
+        await withProject();
+      await ask("keepProjectPlan", { projectId });
+      await sync.syncNow();
+      await sync.disconnect();
+      server = new TestServer(now);
+      server.accountId = "account-2";
+      expect(await sync.prepare(URL, server.code, "Handy")).toMatchObject({
+        projects: { toServer: 1, toDevice: 0, toDelete: 0 },
+      });
+      await connect();
+      const { id, Collections } = await project();
+      expect(id).not.toBe(projectId);
+      const [first, second] = Collections[0].notes.map((n: any) => n.noteId);
+      expect(server.projects).toMatchObject([
+        {
+          ...{ id, name: "Umzug", baselines: [{ taskCount: 2 }] },
+          lists: [{ id: Collections[0].id, name: "Packen" }],
+          dependencies: [{ blockedId: second, blockerId: first }],
+        },
+      ]);
+      expect(server.task(first).fields.listId).toBe(Collections[0].id);
+      await more.isDone();
     });
   });
 
