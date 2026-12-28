@@ -41,6 +41,7 @@ export class TestServer {
   readonly tokens = new Set<string>();
   accountId = "account-1";
   code = "ABCD-EFGH";
+  registration = true;
   carriedOut = 0;
   /** Instead of answering, once: before or after carrying out */
   failNext: "before" | "after" | number | null = null;
@@ -76,6 +77,13 @@ export class TestServer {
     const fail = this.failNext;
     this.failNext = null;
     if (fail === "before") throw new Error("Network request failed");
+    if (url.endsWith("/config.js") && !fail) {
+      // As the real one writes it: serverConfig.controller.ts
+      const { registration } = this;
+      const config = JSON.stringify({ registration, mail: true, plans: false });
+      const script = `window.__DAEX_SERVER__ = ${config};\n`;
+      return { status: 200, text: async () => script };
+    }
     const answer =
       typeof fail === "number" ? null : this.answer(url, message, token);
     const meanwhile = this.meanwhile;

@@ -35,7 +35,7 @@ const MOST_REQUESTS = 2_000;
 export type Fetch = (
   url: string,
   init: {
-    method: "POST" | "DELETE";
+    method: "GET" | "POST" | "DELETE";
     headers: Record<string, string>;
     body?: string;
     signal: AbortSignal;
@@ -65,7 +65,13 @@ export type SyncProblem =
   | "OUTDATED"
   | "FAILED";
 
-export type ConnectProblem = SyncProblem | "ADDRESS" | "CODE" | "TOO_OFTEN";
+export type ConnectProblem =
+  | SyncProblem
+  | "ADDRESS"
+  | "CODE"
+  | "TOO_OFTEN"
+  // Accounts are created by whoever runs the server
+  | "CLOSED";
 
 export class SyncFailure extends Error {
   constructor(readonly problem: ConnectProblem) {
@@ -139,6 +145,25 @@ export class SyncService {
       running: this.running !== null,
       problem: this.problem,
     };
+  }
+
+  /**
+   * Where to create an account, for the browser. Asks the server first, as not
+   * everyone may do so everywhere. Throws SyncFailure.
+   */
+  async registerPage(address: string): Promise<string> {
+    const server = serverAddress(address);
+    // Made for the web interface: a script, see serverConfig.controller.ts
+    const { status, text } = await this.request(
+      "GET",
+      `${server}/config.js`,
+      null,
+    );
+    if (status >= 500) throw new SyncFailure("FAILED");
+    const config = /__DAEX_SERVER__ = .*"registration":(true|false)/.exec(text);
+    if (status !== 200 || !config) throw new SyncFailure("ADDRESS");
+    if (config[1] === "false") throw new SyncFailure("CLOSED");
+    return `${server}/register`;
   }
 
   /**
@@ -436,7 +461,7 @@ export class SyncService {
   }
 
   private async request(
-    method: "POST" | "DELETE",
+    method: "GET" | "POST" | "DELETE",
     url: string,
     message: object | null,
     token?: string,
@@ -461,7 +486,7 @@ export class SyncService {
       } catch {
         // Not from DAEX, e.g. a proxy's error page
       }
-      return { status: response.status, body };
+      return { status: response.status, body, text };
     } catch {
       throw new SyncFailure("OFFLINE");
     } finally {

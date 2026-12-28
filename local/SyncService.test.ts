@@ -536,6 +536,34 @@ describe("SyncService", () => {
     expect(await sync.status()).toMatchObject({ server: null });
   });
 
+  it("tells where to create an account, if the server lets one", async () => {
+    const { sync } = await newPhone();
+    expect(await sync.registerPage(" DAEX.example.org/ ")).toBe(
+      `${URL}/register`,
+    );
+    // Nothing about this device
+    expect(server.requests).toEqual([
+      { url: `${URL}/config.js`, token: undefined, message: null },
+    ]);
+    server.registration = false;
+    await expect(sync.registerPage(URL)).rejects.toMatchObject({
+      problem: "CLOSED",
+    });
+    for (const [answer, problem] of [
+      ["before", "OFFLINE"],
+      [200, "ADDRESS"],
+      [404, "ADDRESS"],
+      [502, "FAILED"],
+    ] as const) {
+      server.failNext = answer;
+      await expect(sync.registerPage(URL)).rejects.toMatchObject({ problem });
+    }
+    await expect(sync.registerPage("http://x.org")).rejects.toMatchObject({
+      problem: "ADDRESS",
+    });
+    expect(await sync.status()).toMatchObject({ server: null });
+  });
+
   describe("with the signal", () => {
     const settle = () => vi.advanceTimersByTimeAsync(0);
     const listening = () => newPhone({ withSignal: true });

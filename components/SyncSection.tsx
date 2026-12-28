@@ -1,4 +1,6 @@
+import { useNetInfo } from "@react-native-community/netinfo";
 import Constants from "expo-constants";
+import * as Linking from "expo-linking";
 import React, { useCallback, useEffect, useRef, useState } from "react";
 import { Alert, Text, TextInput } from "react-native";
 import { Button, styles } from "@/components/LocalGate";
@@ -27,7 +29,24 @@ const PROBLEMS: Record<ConnectProblem, string> = {
     "Unter dieser Adresse ist kein DAEX-Server. Gib nur die Domain ein, z. B. daex.example.org.",
   CODE: "Der Code ist falsch oder abgelaufen. Erzeuge im Browser einen neuen.",
   TOO_OFTEN: "Zu viele Versuche. Warte eine Stunde.",
+  CLOSED:
+    "Auf diesem Server kann man sich nicht selbst registrieren. Wer ihn betreibt, legt dir ein Konto an. Danach geht es hier mit „Ich habe ein Konto“ weiter.",
 };
+
+const NEEDS_NETWORK =
+  "Dafür brauchst du Internet. Deine Aufgaben bleiben hier und kommen später mit.";
+
+interface Form {
+  /** "register": an account comes first, in the browser */
+  step: "register" | "code";
+  address: string;
+  code: string;
+}
+/**
+ * Kept while the app is locked: that happens on the way to the browser and
+ * back. Nothing secret, the code is typed in at the end.
+ */
+let kept: Form | undefined;
 
 const REASONS: Record<string, string> = {
   GONE: "Auf dem Server endgültig gelöscht",
@@ -69,10 +88,11 @@ const contents = (nTasks: number, nAreas: number, nProjects: number) => {
   };
 };
 
-const problemOf = (error: unknown) =>
-  error instanceof SyncFailure
-    ? PROBLEMS[error.problem]
-    : "Das hat nicht geklappt.";
+const problemOf = (error: unknown, isOffline: boolean) => {
+  if (!(error instanceof SyncFailure)) return "Das hat nicht geklappt.";
+  if (error.problem === "OFFLINE" && isOffline) return NEEDS_NETWORK;
+  return PROBLEMS[error.problem];
+};
 
 export function SyncSection({
   session,
@@ -85,7 +105,13 @@ export function SyncSection({
   const { sync, backup } = session;
   const [status, setStatus] = useState<SyncStatus>();
   const [rejected, setRejected] = useState<RejectedChange[]>([]);
-  const [form, setForm] = useState<{ address: string; code: string }>();
+  const [form, showForm] = useState(kept);
+  const setForm = (next: Form | undefined) => {
+    kept = next && { ...next, code: "" };
+    showForm(next);
+  };
+  // Not known at first. A server at home needs the network only
+  const isOffline = useNetInfo().isConnected === false;
   const [offer, setOffer] = useState<Offer>();
   const codeInput = useRef<TextInput>(null);
   const [busy, setBusy] = useState(false);
@@ -120,7 +146,7 @@ export function SyncSection({
     try {
       await work();
     } catch (reason) {
-      setError(problemOf(reason));
+      setError(problemOf(reason, isOffline));
     }
     await refresh();
     setBusy(false);
@@ -130,6 +156,12 @@ export function SyncSection({
     run(async () => {
       const name = Constants.deviceName ?? "Handy";
       setOffer(await sync.prepare(form!.address, form!.code, name));
+    });
+
+  const register = () =>
+    run(async () => {
+      await Linking.openURL(await sync.registerPage(form!.address));
+      setForm({ ...form!, step: "code" });
     });
 
   const connect = () =>
@@ -249,8 +281,9 @@ export function SyncSection({
       ) : form ? (
         <>
           <Text style={styles.text}>
-            Melde dich im Browser an deinem DAEX-Server an und erzeuge dort in
-            den Einstellungen unter „Verbundene Geräte“ einen Code.
+            {form.step === "register"
+              ? "Ein Konto legst du im Browser an, auf einem DAEX-Server. Gib seine Adresse ein. Danach kommst du hierher zurück."
+              : "Melde dich im Browser an deinem DAEX-Server an und erzeuge dort in den Einstellungen unter „Verbundene Geräte“ einen Code. Ist dein Konto neu, bestätige vorher die E-Mail, falls eine kommt."}
           </Text>
           <TextInput
             style={styles.input}
@@ -262,41 +295,66 @@ export function SyncSection({
             autoCapitalize="none"
             autoCorrect={false}
             keyboardType="url"
-            returnKeyType="next"
-            submitBehavior="submit"
-            onSubmitEditing={() => codeInput.current?.focus()}
+            returnKeyType={form.step === "code" ? "next" : "done"}
+            submitBehavior={form.step === "code" ? "submit" : "blurAndSubmit"}
+            onSubmitEditing={() => {
+              // The keyboard covers the button
+              if (form.step === "code") codeInput.current?.focus();
+              else if (form.address.trim()) register();
+            }}
           />
-          <TextInput
-            style={styles.input}
-            ref={codeInput}
-            value={form.code}
-            onChangeText={(code) => setForm({ ...form, code })}
-            placeholder="Code"
-            placeholderTextColor="#888"
-            accessibilityLabel="Code"
-            autoCapitalize="characters"
-            autoCorrect={false}
-            autoComplete="off"
-          />
-          <Button
-            label="Weiter"
-            disabled={busy || !form.address.trim() || !form.code.trim()}
-            onPress={look}
-          />
+          {form.step === "register" ? (
+            <Button
+              label="Registrierung im Browser öffnen"
+              disabled={busy || !form.address.trim()}
+              onPress={register}
+            />
+          ) : (
+            <>
+              <TextInput
+                style={styles.input}
+                ref={codeInput}
+                value={form.code}
+                onChangeText={(code) => setForm({ ...form, code })}
+                placeholder="Code"
+                placeholderTextColor="#888"
+                accessibilityLabel="Code"
+                autoCapitalize="characters"
+                autoCorrect={false}
+                autoComplete="off"
+              />
+              <Button
+                label="Weiter"
+                disabled={busy || !form.address.trim() || !form.code.trim()}
+                onPress={look}
+              />
+            </>
+          )}
           <Button label="Abbrechen" disabled={busy} onPress={cancel} />
         </>
       ) : (
         <>
           <Text style={styles.text}>
             Deine Aufgaben liegen nur auf diesem Gerät. Mit einem DAEX-Server
-            hast du sie auch im Browser und auf anderen Geräten.
+            hast du sie auch im Browser und auf anderen Geräten. Nur dafür
+            brauchst du ein Konto.
           </Text>
+          {isOffline && <Text style={styles.text}>{NEEDS_NETWORK}</Text>}
           {!!status && (
-            <Button
-              label="Mit einem Server verbinden …"
-              disabled={busy}
-              onPress={() => setForm({ address: "", code: "" })}
-            />
+            <>
+              <Button
+                label="Ich habe ein Konto"
+                disabled={busy}
+                onPress={() => setForm({ step: "code", address: "", code: "" })}
+              />
+              <Button
+                label="Neues Konto anlegen"
+                disabled={busy}
+                onPress={() =>
+                  setForm({ step: "register", address: "", code: "" })
+                }
+              />
+            </>
           )}
         </>
       )}
