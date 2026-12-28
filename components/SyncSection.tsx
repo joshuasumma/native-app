@@ -272,7 +272,7 @@ export function SyncSection({
               ? "\nGleichnamige Bereiche werden nicht zusammengelegt."
               : ""}
             {
-              "\n\nErledigte und gelöschte Aufgaben zählen mit. Hat sich seit der letzten Sicherung etwas geändert, fragt die App zuerst nach einem Ordner für eine neue.\n\nWer den Server oder seine Datenbank betreibt, kann die Aufgaben dort lesen."
+              "\n\nErledigte und gelöschte Aufgaben zählen mit. Auch deine Arbeitszeiten und freien Tage gleichen sich ab. Andere im Konto sehen sie nicht, auch keine Admins.\n\nHat sich seit der letzten Sicherung etwas geändert, fragt die App zuerst nach einem Ordner für eine neue.\n\nWer den Server oder seine Datenbank betreibt, kann alles davon dort lesen."
             }
           </Text>
           <Button label="Verbinden" disabled={busy} onPress={connect} />
@@ -372,7 +372,9 @@ export function SyncSection({
                   ? `• Projekt ${title ?? ""}: ${PROJECT_REASONS[reason] ?? PROJECT_REASONS.INVALID}`
                   : about.isArea
                     ? `• Bereich ${title}: ${AREA_REASONS[reason] ?? AREA_REASONS.INVALID}`
-                    : `• ${title || "Gelöschte Aufgabe"}: ${REASONS[reason] ?? REASONS.INVALID}`}
+                    : about.isPlanning
+                      ? "• Arbeitszeiten oder freie Tage: Vom Server nicht angenommen"
+                      : `• ${title || "Gelöschte Aufgabe"}: ${REASONS[reason] ?? REASONS.INVALID}`}
                 {isOnlyHere ? ". Sie bleibt nur auf diesem Gerät." : ""}
                 {text && !isOnlyHere ? `\n${text}` : ""}
               </Text>

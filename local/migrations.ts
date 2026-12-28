@@ -165,6 +165,16 @@ export const MIGRATIONS: readonly string[] = [
   ALTER TABLE tasks ADD COLUMN position TEXT;
   CREATE INDEX tasks_list ON tasks (listId);
   `,
+  // 7: working hours and absences
+  `
+  CREATE TABLE planning (
+    workspaceId TEXT NOT NULL,
+    ownerId TEXT NOT NULL,
+    -- As JSON: read and written as a whole
+    data TEXT NOT NULL,
+    PRIMARY KEY (workspaceId, ownerId)
+  );
+  `,
 ];
 
 export interface MigrateOptions {

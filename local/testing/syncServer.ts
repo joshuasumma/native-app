@@ -5,20 +5,26 @@ import {
   changeProject,
   changeSubtasks,
   ChangeTimes,
+  changePlanning,
   correctClock,
   hasToStartOver,
   isAreaOperation,
+  isPlanningOperation,
   isProjectOperation,
   keysAfter,
   listIdsOf,
   mergeAreaOperation,
   mergeOperation,
+  mergePlanningOperation,
   mergeProjectOperation,
+  NEW_PLANNING,
   NEW_TASK,
   parseOperation,
   parseSyncRequest,
+  PlanningChange,
   ProjectChange,
   ServerArea,
+  ServerPlanning,
   ServerProject,
   SYNC_VERSION,
   SyncResult,
@@ -35,6 +41,7 @@ export class TestServer {
   readonly tasks = new Map<string, TaskState | "gone">();
   areas: ServerArea[] = [];
   projects: ServerProject[] = [];
+  planning: ServerPlanning = { ...NEW_PLANNING, changedAt: null };
   // Tasks of somebody else on this server
   readonly foreign = new Set<string>();
   readonly requests: { url: string; token?: string; message: any }[] = [];
@@ -195,6 +202,21 @@ export class TestServer {
   }
 
   /** From the browser */
+  changePlanning(changes: PlanningChange[]) {
+    for (const change of changes) {
+      const { absences: _, ...hours } = change.after;
+      const { changedAt } = this.planning;
+      this.planning = {
+        ...changePlanning(this.planning, change),
+        changedAt: Object.keys(hours).length
+          ? (change.at ?? this.now())
+          : changedAt,
+      };
+      this.tell();
+    }
+  }
+
+  /** From the browser */
   changeProjects(changes: ProjectChange[]) {
     for (const change of changes) {
       const { projectId: id, at = this.now() } = change;
@@ -336,6 +358,7 @@ export class TestServer {
       }),
       areas: this.areas,
       projects: this.projects,
+      planning: this.planning,
       cursor: String(more ? page.at(-1)![1] : this.count),
       more,
     };
@@ -348,6 +371,12 @@ export class TestServer {
       const result = mergeAreaOperation(this.areas, operation);
       if ("rejected" in result) return { opId, rejected: result.rejected };
       this.changeAreas(result.changes);
+      return { opId, rejected: null };
+    }
+    if (isPlanningOperation(operation)) {
+      const result = mergePlanningOperation(this.planning, operation);
+      if ("rejected" in result) return { opId, rejected: result.rejected };
+      this.changePlanning(result.changes);
       return { opId, rejected: null };
     }
     if (isProjectOperation(operation)) {

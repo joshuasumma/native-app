@@ -3,6 +3,7 @@ import {
   AreaChange,
   Change,
   changedMeanwhile,
+  changePlanning,
   ChangeResult,
   DaexExport,
   DaexStore,
@@ -15,6 +16,8 @@ import {
   NEW_TASK,
   notFound,
   ObjectiveSummary,
+  Planning,
+  PlanningChange,
   ProjectChange,
   ProjectTask,
   roleFromDevice,
@@ -25,6 +28,7 @@ import {
   TaskSummary,
 } from "daex-core";
 import { Database, SqlConnection, SqlValue } from "./database";
+import { readPlanning, writePlanning } from "./planningRows";
 import {
   applyToProject,
   leaveDependencies,
@@ -193,6 +197,8 @@ export interface SqliteStoreOptions {
  * and keeps its id: its id in the archive is the task id.
  */
 export class SqliteStore implements DaexStore {
+  // Not on the device yet
+  readonly hasCalendar = false;
   private readonly workspaceId: string;
   private readonly now: () => Date;
   private readonly timeZone: string;
@@ -462,9 +468,21 @@ export class SqliteStore implements DaexStore {
     return [];
   }
 
-  // Without the calendar, a free time would be wrong
-  async getPlanning(): Promise<null> {
-    return null;
+  getPlanning(userId: string): Promise<Planning> {
+    const owner = { workspaceId: this.workspaceId, userId };
+    return this.database.use((db) => readPlanning(db, owner));
+  }
+
+  commitPlanning(actor: Actor, changes: PlanningChange[]): Promise<void> {
+    const { userId } = actor;
+    const owner = { workspaceId: this.workspaceId, userId };
+    return this.database.transaction(async (db) => {
+      for (const change of changes) {
+        const planning = changePlanning(await readPlanning(db, owner), change);
+        await writePlanning(db, owner, planning);
+        await this.writeLog(db, actor, change.action, userId, change);
+      }
+    });
   }
 
   listDoneTasks(userId: string, from: Date): Promise<DoneTask[]> {
@@ -637,6 +655,10 @@ export class SqliteStore implements DaexStore {
         "SELECT * FROM subtasks WHERE workspaceId = ? ORDER BY createdAt, rowid",
         where,
       );
+      const [planning] = await db.all<{ ownerId: string; data: string }>(
+        "SELECT ownerId, data FROM planning WHERE workspaceId = ?",
+        where,
+      );
       const changes = await db.all<LogRow>(
         "SELECT * FROM changes WHERE workspaceId = ? ORDER BY seq",
         where,
@@ -650,7 +672,7 @@ export class SqliteStore implements DaexStore {
 
       const data: DaexExport = {
         format: "daex-export",
-        version: 5,
+        version: 6,
         exportedAt: this.now().toISOString(),
         areas: areas.map((row) => ({ ...row })),
         // Dates become text
@@ -674,6 +696,9 @@ export class SqliteStore implements DaexStore {
               createdAt,
             })),
         })),
+        planning: planning
+          ? { ...JSON.parse(planning.data), ownerId: planning.ownerId }
+          : null,
         changes: changes.map((row) => ({
           userId: row.userId,
           source: row.source,
@@ -707,6 +732,7 @@ export class SqliteStore implements DaexStore {
         `SELECT (SELECT count(*) FROM tasks) +
                 (SELECT count(*) FROM areas) +
                 (SELECT count(*) FROM projects) +
+                (SELECT count(*) FROM planning) +
                 (SELECT count(*) FROM changes) AS count`,
       );
       if (count) throw new Error("Only an empty database can be filled");
@@ -749,6 +775,10 @@ export class SqliteStore implements DaexStore {
             workspaceId,
           });
         }
+      }
+      if (data.planning) {
+        const { ownerId: userId, ...planning } = data.planning;
+        await writePlanning(db, { workspaceId, userId }, planning);
       }
       const text = (value: unknown) =>
         value === null ? null : JSON.stringify(value);

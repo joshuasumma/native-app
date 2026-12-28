@@ -393,7 +393,10 @@ export class SyncService {
       const adopted = await store.adopt(token, answer);
       this.cursor = answer.cursor;
       const isAny =
-        adopted.taskIds.length > 0 || adopted.areas || adopted.projects;
+        adopted.taskIds.length > 0 ||
+        adopted.areas ||
+        adopted.projects ||
+        adopted.planning;
       if (isAny && !this.stopped) onAdopted?.(adopted);
       if (!answer.more && !batch.more) {
         this.listen({ server, token });

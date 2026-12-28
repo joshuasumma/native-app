@@ -8,7 +8,9 @@ import {
   deleteSubtasks,
   deleteTask,
   finishTask,
+  NEW_PLANNING,
   restoreTask,
+  updatePlanning,
   updateSubtask,
   updateTask,
 } from "daex-core";
@@ -349,6 +351,35 @@ describe("migrations", () => {
       ...{ listId: null, position: null },
     });
     expect(await store.listProjects("me")).toEqual([]);
+  });
+
+  // As version 6 wrote it
+  it("still reads a database of version 6", async () => {
+    const database = memoryDatabase();
+    await migrate(database, {
+      backup: noBackup,
+      migrations: MIGRATIONS.slice(0, 6),
+    });
+    const at = "2026-12-25T10:00:00.000Z";
+    await database.use((db) =>
+      db.exec(`INSERT INTO projects VALUES
+        ('p', 'local', 'me', 'Umzug', NULL, NULL, NULL, NULL, NULL, 60,
+         '${at}', '${at}');
+        INSERT INTO lists VALUES
+        ('inbox', 'local', 'p', 1, '', NULL, NULL, NULL, 'OPEN', 'a0');`),
+    );
+    await migrate(database, { backup: async () => {} });
+    const store = new SqliteStore(database, { workspaceId: "local" });
+    expect(await store.listProjects("me")).toMatchObject([
+      { id: "p", inboxListId: "inbox", weeklyMinutes: 60 },
+    ]);
+    const planning = await store.getPlanning("me");
+    expect(planning).toEqual(NEW_PLANNING);
+    await store.commitPlanning(
+      actor,
+      updatePlanning(planning, { bufferPercent: 0 }),
+    );
+    expect((await store.getPlanning("me")).bufferPercent).toBe(0);
   });
 
   const next = [...MIGRATIONS, "CREATE TABLE added (id TEXT)"];

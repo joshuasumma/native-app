@@ -86,8 +86,8 @@ export function DaexWebView({
   }, []);
 
   useEffect(() => {
-    onAdopted(({ taskIds: ids, areas, projects }) =>
-      send({ type: "TASKS_CHANGED", ids, areas, projects }),
+    onAdopted(({ taskIds: ids, areas, projects, planning }) =>
+      send({ type: "TASKS_CHANGED", ids, areas, projects, planning }),
     );
     return () => onAdopted(null);
   }, [onAdopted, send]);

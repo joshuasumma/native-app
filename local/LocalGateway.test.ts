@@ -53,6 +53,12 @@ describe("LocalGateway", () => {
         data: { id: many[0].id, kanbanStatus: "WAITING", ...waits, ...planned },
       }),
     ).toMatchObject({ ...waits, ...planned });
+    const day = { start: "09:00", end: "17:00" };
+    const workHours = [day, null, null, null, null, null, null];
+    expect(await ask("updatePlanning", { workHours })).toMatchObject({
+      ...{ workHours, bufferPercent: 20, estimateFactor: null },
+    });
+    expect(await ask("getPlanning")).toMatchObject({ workHours });
     expect(await ask("getWeek", { date: "2026-12-30" })).toMatchObject({
       week: "2026-12-28",
       // The calendar is not on the device
@@ -265,10 +271,12 @@ describe("LocalGateway", () => {
 
   it("shows nothing of what is not on the device", async () => {
     const { gateway } = await setup();
-    expect(await gateway.handle("getProjectTasks", { projectId: "p" })).toEqual({
-      ok: true,
-      data: [],
-    });
+    expect(await gateway.handle("getProjectTasks", { projectId: "p" })).toEqual(
+      {
+        ok: true,
+        data: [],
+      },
+    );
   });
 
   it("shares nothing and files nothing into unknown lists", async () => {

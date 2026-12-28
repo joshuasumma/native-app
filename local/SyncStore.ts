@@ -1,11 +1,14 @@
 import {
   applyAreas,
+  applyPlanning,
   applyProjects,
   applyState,
   AreaState,
   CoreError,
   isGone,
+  NEW_PLANNING,
   parseOperation,
+  Planning,
   Project,
   ProjectState,
   SYNC_PAGE,
@@ -13,8 +16,10 @@ import {
   SyncOperation,
   SyncResult,
   TaskState,
+  updatePlanning,
 } from "daex-core";
 import { Database, SqlConnection } from "./database";
+import { readPlanning, writePlanning } from "./planningRows";
 import {
   isAboutProject,
   PART_NAMES,
@@ -101,6 +106,8 @@ export interface Adopted {
   areas: boolean;
   // The same for projects and what is in them
   projects: boolean;
+  // Working hours or absences
+  planning: boolean;
 }
 
 /** What the user did here and the server did not carry out */
@@ -108,6 +115,7 @@ export interface RejectedChange {
   opId: string;
   isArea: boolean;
   isProject: boolean;
+  isPlanning: boolean;
   // Or the name of the area or project
   title: string | null;
   reason: string;
@@ -137,6 +145,8 @@ export interface SyncStoreOptions {
   now?: () => Date;
 }
 
+const PLANNING = "planning.update";
+
 /** An entry of the log as the server wants it, see operationOf in daex-core */
 function toMessage({ opId, taskId, action, createdAt, before, after }: LogRow) {
   const parts = [before, after].map((text) => {
@@ -165,6 +175,12 @@ function toMessage({ opId, taskId, action, createdAt, before, after }: LogRow) {
       ...((isUpdate || isNew) && { after: withoutNames(wanted.rest) }),
     };
   }
+  if (action === PLANNING) {
+    return {
+      ...{ opId, action, at: createdAt },
+      ...{ before: had.rest, after: wanted.rest },
+    };
+  }
   if (action.startsWith("area.")) {
     return {
       // Kept in the same column
@@ -184,9 +200,10 @@ function toMessage({ opId, taskId, action, createdAt, before, after }: LogRow) {
   };
 }
 
-/** The entries of all areas, or of all projects */
+/** The entries of all areas, of all projects, or of the working hours */
 const ABOUT = {
   areas: "action LIKE 'area.%'",
+  planning: `action = '${PLANNING}'`,
   projects: ["project", "list", "milestone", "dependency", "baseline"]
     .map((name) => `action LIKE '${name}.%'`)
     .join(" OR "),
@@ -311,6 +328,7 @@ export class SyncStore {
           (row.action.startsWith("project.") ? (name ?? null) : null);
         return {
           ...{ opId: row.opId, isArea, isProject },
+          isPlanning: row.action === PLANNING,
           title: isArea ? (name ?? null) : isProject ? projectName : row.title,
           reason,
           text: texts.filter(Boolean).join("\n") || null,
@@ -449,6 +467,7 @@ export class SyncStore {
       // First, the tasks belong into them
       const areas = await this.putAreas(db, answer.areas);
       const projects = await this.putProjects(db, answer.projects);
+      const planning = await this.putPlanning(db, answer.planning);
       const taskIds: string[] = [];
       for (const state of answer.states) {
         const { id } = state;
@@ -470,11 +489,11 @@ export class SyncStore {
         answer.states.map(({ id }) => id),
       );
       const now = this.now().toISOString();
-      const isAny = taskIds.length > 0 || areas || projects;
+      const isAny = taskIds.length > 0 || areas || projects || planning;
       if (isAny) await this.set(db, ADOPTED_AT, now);
       await this.set(db, "sync.cursor", answer.cursor);
       await this.set(db, "sync.lastAt", now);
-      return { taskIds, areas, projects };
+      return { taskIds, areas, projects, planning };
     });
   }
 
@@ -574,17 +593,53 @@ export class SyncStore {
     action: SyncOperation["action"],
     at: Date,
     after: object,
+    before: object | null = null,
   ) {
     const { workspaceId, userId } = this.options;
     await db.run(
       `INSERT INTO changes
-         (workspaceId, userId, source, action, taskId, after, createdAt, opId)
-       VALUES (?, ?, 'sync', ?, ?, ?, ?, lower(hex(randomblob(16))))`,
+         (workspaceId, userId, source, action, taskId, before, after,
+          createdAt, opId)
+       VALUES (?, ?, 'sync', ?, ?, ?, ?, ?, lower(hex(randomblob(16))))`,
       [
         ...[workspaceId, userId, action, id],
+        before && JSON.stringify(before),
         ...[JSON.stringify(after), at.toISOString()],
       ],
     );
+  }
+
+  // ---- Working hours and absences ----
+
+  private async putPlanning(
+    db: SqlConnection,
+    there: Planning,
+  ): Promise<boolean> {
+    // Absences are nobody's business: once sent they leave the log
+    await db.run(
+      `UPDATE changes SET before = NULL, after = NULL
+       WHERE ${ABOUT.planning} AND workspaceId = ? AND sent = 1`,
+      [this.options.workspaceId],
+    );
+    const pending = await this.pendingOf(db, "planning");
+    const wanted = applyPlanning(there, pending);
+    const here = await readPlanning(db, this.options);
+    if (!updatePlanning(here, wanted).length) return false;
+    await writePlanning(db, this.options, wanted);
+    return true;
+  }
+
+  /**
+   * To be sent as if told long ago: hours the other account has stay, absences
+   * from both are kept
+   */
+  private async copyPlanning(db: SqlConnection) {
+    const { userId } = this.options;
+    const planning = await readPlanning(db, this.options);
+    for (const change of updatePlanning(NEW_PLANNING, planning)) {
+      const { action, before, after } = change;
+      await this.log(db, userId, action, new Date(0), after, before);
+    }
   }
 
   // ---- The areas ----
@@ -865,6 +920,7 @@ export class SyncStore {
       "UPDATE changes SET sent = 1, rejected = NULL WHERE workspaceId = ?",
       [workspaceId],
     );
+    await this.copyPlanning(db);
     await this.copyAreas(db);
     const links = await this.copyProjects(db);
     const newIds = new Map<string, string>();

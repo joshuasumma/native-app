@@ -49,6 +49,8 @@ async function setup() {
 }
 
 /** One of everything a workspace can hold */
+const DAY_OFF = "2027-01-04";
+
 async function fill(ask: (e: string, p?: unknown) => Promise<any>) {
   const open = await ask("createTask", {
     noteData: {
@@ -80,6 +82,9 @@ async function fill(ask: (e: string, p?: unknown) => Promise<any>) {
   });
   await ask("addTaskToProject", { projectId, taskId: open.id });
   await ask("keepProjectPlan", { projectId });
+  await ask("updatePlanning", {
+    ...{ bufferPercent: 10, absences: [{ start: DAY_OFF, end: DAY_OFF }] },
+  });
   const done = await ask("createTask", { noteData: { title: "fertig" } });
   await ask("finishTask", { id: done.id });
   const gone = await ask("createTask", { noteData: { title: "weg" } });
@@ -103,6 +108,10 @@ describe("export and import", () => {
       { name: "Umzug", lists: [{ name: "Packen" }], baselines: [{}] },
     ]);
     expect(data.tasks[0].listId).toBe(data.projects[0].inboxListId);
+    expect(data.planning).toMatchObject({
+      ...{ ownerId: "local", bufferPercent: 10 },
+      absences: [{ start: DAY_OFF, end: DAY_OFF }],
+    });
     // Whatever their order
     const reversed = { ...read, areas: [...read.areas].reverse() };
     await (await emptyStore()).importData(reversed);

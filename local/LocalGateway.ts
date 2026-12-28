@@ -26,6 +26,7 @@ import {
   restoreTask,
   storeStatusOf,
   TaskFields,
+  updatePlanning,
   updateSubtask,
   updateTask,
 } from "daex-core";
@@ -261,6 +262,12 @@ export class LocalGateway {
     return answer;
   }
 
+  /** Without recorded times, nothing tells how good the estimates are */
+  private async planning() {
+    const planning = await this.store.getPlanning(LOCAL_USER_ID);
+    return { ...planning, estimateFactor: null };
+  }
+
   /** Never rejects */
   private async answer(
     event: unknown,
@@ -410,6 +417,16 @@ export class LocalGateway {
 
     getWeek: ({ date }) =>
       loadWeek(this.store, LOCAL_USER_ID, { date, now: this.now() }),
+
+    getPlanning: () => this.planning(),
+
+    updatePlanning: async (request) => {
+      const current = await this.store.getPlanning(LOCAL_USER_ID);
+      const changes = updatePlanning(current, request);
+      await this.store.commitPlanning(this.actor, changes);
+      if (changes.length) this.onCommit();
+      return this.planning();
+    },
 
     getAreas: async () => (await this.areas()).map(toArea),
 

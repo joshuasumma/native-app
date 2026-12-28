@@ -1,14 +1,17 @@
 /// <reference types="node" />
 import { randomUUID } from "node:crypto";
 import {
-  updateProject,
-  deleteProject,
   createList,
   createTasks,
+  deleteProject,
   finishTask,
+  NEW_PLANNING,
   parseExport,
   parseSyncAnswer,
+  Planning,
   SYNC_VERSION,
+  updatePlanning,
+  updateProject,
   updateTask,
 } from "daex-core";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
@@ -254,6 +257,7 @@ describe("SyncService", () => {
       states: [],
       areas: [],
       projects: [],
+      planning: NEW_PLANNING,
       more: false,
     };
     await expect(
@@ -1021,6 +1025,86 @@ describe("SyncService", () => {
       ]);
       expect(server.task(first).fields.listId).toBe(Collections[0].id);
       await more.isDone();
+    });
+  });
+
+  describe("working hours and absences", () => {
+    const day = { start: "09:00", end: "17:00" };
+    const workHours = [day, day, day, day, day, null, null];
+    const easter = { start: "2027-03-26", end: "2027-03-29" };
+    const summer = { start: "2027-07-05", end: "2027-07-16" };
+    const browser = (wanted: Partial<Planning>) => {
+      const { changedAt: _, ...current } = server.planning;
+      server.changePlanning(updatePlanning(current, wanted));
+    };
+
+    it("are the same on both sides, days off from both are kept", async () => {
+      const { ask, connect, sync, adopted, log } = await newPhone();
+      await ask("updatePlanning", { absences: [summer] });
+      browser({ workHours, absences: [easter] });
+      await connect();
+      const both = {
+        ...{ ...NEW_PLANNING, workHours, absences: [easter, summer] },
+      };
+      expect(server.planning).toMatchObject(both);
+      expect(await ask("getPlanning")).toEqual({
+        ...{ ...both, estimateFactor: null },
+      });
+      // No task, but something to show
+      expect(adopted).toEqual([[]]);
+      // Nothing about absences stays in the log
+      expect(JSON.stringify(await log())).not.toContain(summer.start);
+
+      const { length } = adopted;
+      await ask("updatePlanning", { absences: [easter] });
+      await sync.syncNow();
+      expect(server.planning.absences).toEqual([easter]);
+      // The page knows what was done on it
+      expect(adopted).toHaveLength(length);
+      expect(await sync.status()).toMatchObject({ waiting: 0, rejected: 0 });
+    });
+
+    it("keep what was entered while the server was answering", async () => {
+      const { ask, connect, sync } = await newPhone();
+      await connect();
+      await ask("updatePlanning", { bufferPercent: 0 });
+      server.meanwhile = async () => {
+        await ask("updatePlanning", { absences: [easter] });
+      };
+      await sync.syncNow();
+      expect(await ask("getPlanning")).toMatchObject({
+        ...{ bufferPercent: 0, absences: [easter] },
+      });
+      await sync.syncNow();
+      expect(server.planning.absences).toEqual([easter]);
+    });
+
+    it("go to another account, whose own hours stay", async () => {
+      const { ask, connect, sync } = await newPhone();
+      await ask("updatePlanning", { workHours, absences: [summer] });
+      await connect();
+      const change = async (accountId: string, wanted: Partial<Planning>) => {
+        await sync.disconnect();
+        server = new TestServer(now);
+        server.accountId = accountId;
+        browser(wanted);
+        await connect();
+        const { estimateFactor: _, ...here } = await ask("getPlanning");
+        expect(server.planning).toMatchObject(here);
+        return here;
+      };
+      // Its reserve was changed, its hours never
+      expect(
+        await change("account-2", { bufferPercent: 0, absences: [easter] }),
+      ).toEqual({
+        ...{ workHours, bufferPercent: 0, weekHours: [] },
+        absences: [easter, summer],
+      });
+      const mornings = Array(7).fill({ start: "08:00", end: "12:00" });
+      expect(await change("account-3", { workHours: mornings })).toMatchObject({
+        workHours: mornings,
+        absences: [easter, summer],
+      });
     });
   });
 
