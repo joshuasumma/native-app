@@ -25,6 +25,7 @@ import {
   ScheduleSeries,
   TaskDetails,
   TaskFields,
+  TaskSlot,
   TaskSummary,
 } from "daex-core";
 import { Database, SqlConnection, SqlValue } from "./database";
@@ -38,6 +39,7 @@ import {
   toLogged,
   writeProject,
 } from "./projectRows";
+import { applyToSlot, readSlots, readTaskSlots, writeSlots } from "./slotRows";
 
 /** How long deleted tasks stay (decision 0006); finished ones stay for good */
 export const TRASH_DAYS = 30;
@@ -223,6 +225,7 @@ export class SqliteStore implements DaexStore {
         name: string;
         parentId: string | null;
       }>("SELECT id, name, parentId FROM areas WHERE id = ?", [task.areaId]);
+      const slots = await readSlots(db, taskId);
       const blockers = await readBlockers(db, this.workspaceId);
       const projects = await db.all<{ id: string; name: string }>(
         `SELECT projects.id, projects.name FROM projects
@@ -257,11 +260,11 @@ export class SqliteStore implements DaexStore {
         })),
         projects,
         blockedBy: blockers.get(taskId) ?? [],
+        schedule: slots.map(({ start, end }) => ({ start, end, title: null })),
         // Not on the device yet
         collections: [],
         objective: null,
         keyResult: null,
-        schedule: [],
       };
     });
   }
@@ -459,11 +462,39 @@ export class SqliteStore implements DaexStore {
     });
   }
 
-  // Calendar and goals are not on the device yet
-  async listSchedule(): Promise<ScheduleSeries[]> {
-    return [];
+  listSlots(userId: string, taskId?: string): Promise<TaskSlot[]> {
+    const owner = { workspaceId: this.workspaceId, userId };
+    return this.database.use((db) => readTaskSlots(db, owner, taskId));
   }
 
+  /** Only what is planned for tasks: no calendar is on the device yet */
+  async listSchedule(
+    userId: string,
+    from: Date,
+    to: Date,
+  ): Promise<ScheduleSeries[]> {
+    const slots = await this.listSlots(userId);
+    const titles = new Map(
+      (await this.listTasks(userId)).map(({ id, fields }) => [
+        ...([id, fields.title] as const),
+      ]),
+    );
+    return slots
+      .filter(
+        ({ start, end, status, isTaskDone }) =>
+          start < to &&
+          end >= from &&
+          status !== "PAUSED" &&
+          // If the task was done early, the time is free
+          !(isTaskDone && start > this.now()),
+      )
+      .map(({ id, start, end, taskId }) => ({
+        ...{ id, start, end, taskId, title: null, type: "taskSchedule" },
+        ...{ recurrence: [], taskTitle: titles.get(taskId) ?? null },
+      }));
+  }
+
+  // Goals are not on the device yet
   async listCurrentObjectives(): Promise<ObjectiveSummary[]> {
     return [];
   }
@@ -655,6 +686,16 @@ export class SqliteStore implements DaexStore {
         "SELECT * FROM subtasks WHERE workspaceId = ? ORDER BY createdAt, rowid",
         where,
       );
+      const slots = await db.all<{
+        id: string;
+        taskId: string;
+        startsAt: string;
+        endsAt: string;
+        status: TaskSlot["status"];
+      }>(
+        "SELECT * FROM slots WHERE workspaceId = ? ORDER BY startsAt, id",
+        where,
+      );
       const [planning] = await db.all<{ ownerId: string; data: string }>(
         "SELECT ownerId, data FROM planning WHERE workspaceId = ?",
         where,
@@ -672,7 +713,7 @@ export class SqliteStore implements DaexStore {
 
       const data: DaexExport = {
         format: "daex-export",
-        version: 6,
+        version: 7,
         exportedAt: this.now().toISOString(),
         areas: areas.map((row) => ({ ...row })),
         // Dates become text
@@ -694,6 +735,11 @@ export class SqliteStore implements DaexStore {
               text,
               isFinished: isFinished === 1,
               createdAt,
+            })),
+          slots: slots
+            .filter((s) => s.taskId === row.id)
+            .map(({ id, startsAt: start, endsAt: end, status }) => ({
+              ...{ id, start, end, status },
             })),
         })),
         planning: planning
@@ -760,7 +806,7 @@ export class SqliteStore implements DaexStore {
         );
       }
       for (const task of data.tasks) {
-        const { subtasks, archive, ...columns } = task;
+        const { subtasks, slots, archive, ...columns } = task;
         await insert("tasks", {
           ...columns,
           workspaceId,
@@ -775,6 +821,12 @@ export class SqliteStore implements DaexStore {
             workspaceId,
           });
         }
+        await writeSlots(
+          ...([db, workspaceId, task.id] as const),
+          slots.map(({ start, end, ...slot }) => ({
+            ...{ ...slot, start: new Date(start), end: new Date(end) },
+          })),
+        );
       }
       if (data.planning) {
         const { ownerId: userId, ...planning } = data.planning;
@@ -976,6 +1028,22 @@ export class SqliteStore implements DaexStore {
         ]);
         return { taskId };
       }
+
+      case "slot.create":
+      case "slot.update":
+      case "slot.delete": {
+        const { taskId } = change;
+        // Also of a finished one
+        const found = await db.all(
+          `SELECT 1 FROM tasks
+           WHERE id = ? AND workspaceId = ? AND ownerId = ?
+             AND archiveType IS NOT 'DELETED'`,
+          [taskId, this.workspaceId, actor.userId],
+        );
+        if (!found.length) throw notFound("Task");
+        await applyToSlot(db, this.workspaceId, change);
+        return { taskId };
+      }
     }
   }
 
@@ -1052,7 +1120,10 @@ export class SqliteStore implements DaexStore {
         : archivedTaskId
           ? { archivedTaskId }
           : null;
-    const part = "subtaskId" in change && { subtaskId: change.subtaskId };
+    const part =
+      "subtaskId" in change
+        ? { subtaskId: change.subtaskId }
+        : "slotId" in change && { slotId: change.slotId };
     const whole = (value: object | null) => value && { ...part, ...value };
     await this.writeLog(db, actor, change.action, taskId, {
       before: whole(before),

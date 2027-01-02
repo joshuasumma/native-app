@@ -4,9 +4,11 @@ import {
   CoreError,
   AreaChange,
   createArea,
+  createSlot,
   createSubtasks,
   createTasks,
   deleteArea,
+  deleteSlot,
   deleteSubtasks,
   deleteTask,
   findArea,
@@ -24,9 +26,12 @@ import {
   renameArea,
   RequestOf,
   restoreTask,
+  SlotFields,
   storeStatusOf,
   TaskFields,
+  TaskSlot,
   updatePlanning,
+  updateSlot,
   updateSubtask,
   updateTask,
 } from "daex-core";
@@ -53,7 +58,6 @@ const PAGE_SIZE = 50;
 const EMPTY_READS = new Map<string, unknown>([
   ["getProjectTasks", []],
   ["getCollections", []],
-  ["getScheduleItems", []],
   ["getRoutines", []],
   ["getCalendarItems", []],
   ["getGoogleCalendarEntries", []],
@@ -152,6 +156,28 @@ const toSubtask = (noteId: string, subtask: SubtaskRecord) => ({
   createdAt: subtask.createdAt.toISOString(),
 });
 
+/** The server's shape; once the task is finished, it points to the archive */
+const toScheduleItem = ({
+  id,
+  taskId,
+  isTaskDone,
+  start,
+  end,
+  status,
+}: TaskSlot) => ({
+  id,
+  noteId: isTaskDone ? null : taskId,
+  archivedNoteId: isTaskDone ? taskId : null,
+  type: "taskSchedule" as const,
+  title: "",
+  scheduleStart: start.toISOString(),
+  scheduleEnd: end.toISOString(),
+  timeZone: "",
+  recurrence: [],
+  origin: "daex" as const,
+  status,
+});
+
 const toArchivedSummary = ({ id, fields, archive }: TaskRecord) => ({
   id,
   title: fields.title,
@@ -197,6 +223,19 @@ const toFields = ({
       remainingEffort === null ? null : Math.round(remainingEffort / 60),
   }),
 });
+
+type SlotInput = RequestOf<"updateScheduleItemNote">["props"];
+
+/** Only what was given. Without an end no time is set aside */
+const toSlotFields = ({
+  scheduleStart,
+  scheduleEnd,
+  status,
+}: Omit<SlotInput, "id">) => {
+  const start = scheduleStart ? new Date(scheduleStart) : undefined;
+  const end = scheduleEnd ? new Date(scheduleEnd) : start;
+  return { start, end, status } satisfies Partial<SlotFields>;
+};
 
 /** The area to put a new task in. Everything else the options can say is sharing */
 const areaIn = (
@@ -312,6 +351,7 @@ export class LocalGateway {
       subtasks: (await this.store.listSubtasks(id)).map((subtask) =>
         toSubtask(id, subtask),
       ),
+      NoteScheduling: await this.scheduleOf(id),
       assetLinks: [],
       timerRecords: [],
     }),
@@ -360,6 +400,7 @@ export class LocalGateway {
       await this.commit(restoreTask(archived));
       return {
         ...(await this.listed(id)),
+        NoteScheduling: await this.scheduleOf(id),
         originalNoteId: id,
       };
     },
@@ -414,6 +455,30 @@ export class LocalGateway {
       await this.commit(deleteSubtasks(await this.load(id), data.ids));
       return { ids: data.ids };
     },
+
+    getScheduleItems: async () =>
+      (await this.store.listSlots(LOCAL_USER_ID)).map(toScheduleItem),
+
+    createScheduleItemNote: async ({ id, props }) => {
+      const task = await this.planned(id);
+      const fields = toSlotFields(props);
+      const start = fields.start!;
+      await this.commit(createSlot(task, { ...fields, start }, this.newId));
+      const slots = await this.store.listSlots(LOCAL_USER_ID, id);
+      return toScheduleItem(
+        slots.find((slot) => slot.start.getTime() === start.getTime())!,
+      );
+    },
+
+    updateScheduleItem: async ({ props }) =>
+      this.changeSlot(await this.taskOfSlot(props.id), props),
+
+    updateScheduleItemNote: ({ id, props }) => this.changeSlot(id, props),
+
+    deleteScheduleItem: async ({ props: { id } }) =>
+      this.removeSlot(await this.taskOfSlot(id), id),
+
+    deleteScheduleItemNote: ({ id, props }) => this.removeSlot(id, props.id),
 
     getWeek: ({ date }) =>
       loadWeek(this.store, LOCAL_USER_ID, { date, now: this.now() }),
@@ -483,6 +548,36 @@ export class LocalGateway {
     ).map((position) => ({
       ...{ listId: id, position, storeStatus: storeStatusOf(project, id) },
     }));
+  }
+
+  private async scheduleOf(taskId: string) {
+    const slots = await this.store.listSlots(LOCAL_USER_ID, taskId);
+    return slots.map(toScheduleItem);
+  }
+
+  private async taskOfSlot(id: string) {
+    const slots = await this.store.listSlots(LOCAL_USER_ID);
+    const slot = slots.find((candidate) => candidate.id === id);
+    if (!slot) throw notFound("Slot");
+    return slot.taskId;
+  }
+
+  /** A task with when it is to be done */
+  private async planned(id: string) {
+    const slots = await this.store.listSlots(LOCAL_USER_ID, id);
+    return { ...(await this.load(id)), slots };
+  }
+
+  private async changeSlot(taskId: string, { id, ...input }: SlotInput) {
+    const task = await this.planned(taskId);
+    await this.commit(updateSlot(task, id, toSlotFields(input)));
+    const slots = await this.scheduleOf(taskId);
+    return slots.find((slot) => slot.id === id);
+  }
+
+  private async removeSlot(taskId: string, id: string) {
+    await this.commit(deleteSlot(await this.planned(taskId), id));
+    return { id, noteId: taskId };
   }
 
   private areas() {

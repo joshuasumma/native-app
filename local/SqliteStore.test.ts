@@ -3,6 +3,7 @@ import {
   Actor,
   Change,
   createArea,
+  createSlot,
   createSubtasks,
   createTasks,
   deleteSubtasks,
@@ -184,9 +185,30 @@ describe("SqliteStore on the device", () => {
     expect(JSON.stringify(log)).not.toContain("geheim");
     expect(JSON.stringify(log)).not.toContain("Geheim");
     expect(JSON.stringify(log)).toContain("Fertig");
-    expect(
-      await database.use((db) => db.all("SELECT * FROM subtasks")),
-    ).toEqual([]);
+    for (const table of ["subtasks", "slots"]) {
+      expect(
+        await database.use((db) => db.all(`SELECT * FROM ${table}`)),
+      ).toEqual([]);
+    }
+  });
+
+  it("tells the plan, but not that of tasks done early", async () => {
+    const { store, load } = await withTask();
+    const day = (n: number) => new Date(Date.UTC(2026, 11, n));
+    for (const n of [25, 27]) {
+      const slots = await store.listSlots("me", "t1");
+      const task = { ...(await load()), slots };
+      await store.commit(
+        actor,
+        createSlot(task, { start: day(n) }, () => `d${n}`),
+      );
+    }
+    const ids = async () =>
+      (await store.listSchedule("me", day(25), day(28))).map(({ id }) => id);
+    expect(await ids()).toEqual(["d25", "d27"]);
+    expect((await store.getTask("me", "t1"))!.schedule).toHaveLength(2);
+    await store.commit(actor, finishTask(await load()));
+    expect(await ids()).toEqual(["d25"]);
   });
 
   it("shows another workspace nothing", async () => {
@@ -380,6 +402,40 @@ describe("migrations", () => {
       updatePlanning(planning, { bufferPercent: 0 }),
     );
     expect((await store.getPlanning("me")).bufferPercent).toBe(0);
+  });
+
+  // As version 7 wrote it
+  it("still reads a database of version 7", async () => {
+    const database = memoryDatabase();
+    await migrate(database, {
+      backup: noBackup,
+      migrations: MIGRATIONS.slice(0, 7),
+    });
+    const at = "2026-12-25T10:00:00.000Z";
+    await database.use((db) =>
+      db.exec(`INSERT INTO tasks VALUES
+        ('old', 'local', 'me', 'Alt', NULL, 50, 50, NULL, 30, 'OPEN', 'OPEN',
+         'OPEN', 'OPEN', NULL, '${at}', '${at}', NULL, NULL, NULL,
+         NULL, NULL, NULL, NULL, NULL, NULL);
+        INSERT INTO planning VALUES
+        ('local', 'me', '${JSON.stringify(NEW_PLANNING)}')`),
+    );
+    await migrate(database, { backup: async () => {} });
+    const store = new SqliteStore(database, { workspaceId: "local" });
+    const task = (await store.loadTask("me", "old"))!;
+    expect(task.fields.title).toBe("Alt");
+    expect(await store.listSlots("me")).toEqual([]);
+    const start = new Date("2027-01-02T00:00:00.000Z");
+    await store.commit(
+      actor,
+      createSlot({ ...task, slots: [] }, { start }, () => "d"),
+    );
+    expect(await store.listSlots("me")).toEqual([
+      {
+        ...{ id: "d", taskId: "old", isTaskDone: false },
+        ...{ start, end: start, status: "OPEN" },
+      },
+    ]);
   });
 
   const next = [...MIGRATIONS, "CREATE TABLE added (id TEXT)"];

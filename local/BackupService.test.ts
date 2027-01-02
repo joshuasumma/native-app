@@ -86,6 +86,11 @@ async function fill(ask: (e: string, p?: unknown) => Promise<any>) {
     ...{ bufferPercent: 10, absences: [{ start: DAY_OFF, end: DAY_OFF }] },
   });
   const done = await ask("createTask", { noteData: { title: "fertig" } });
+  for (const { id } of [open, done]) {
+    const day = "2026-12-25T00:00:00.000Z";
+    const props = { type: "taskSchedule", scheduleStart: day };
+    await ask("createScheduleItemNote", { id, props });
+  }
   await ask("finishTask", { id: done.id });
   const gone = await ask("createTask", { noteData: { title: "weg" } });
   await ask("deleteTask", { id: gone.id });
@@ -108,6 +113,12 @@ describe("export and import", () => {
       { name: "Umzug", lists: [{ name: "Packen" }], baselines: [{}] },
     ]);
     expect(data.tasks[0].listId).toBe(data.projects[0].inboxListId);
+    const day = "2026-12-25T00:00:00.000Z";
+    expect(data.tasks.map(({ slots }) => slots)).toMatchObject([
+      [{ start: day, end: day, status: "OPEN" }],
+      [{ start: day, end: day, status: "OPEN" }],
+      [],
+    ]);
     expect(data.planning).toMatchObject({
       ...{ ownerId: "local", bufferPercent: 10 },
       absences: [{ start: DAY_OFF, end: DAY_OFF }],

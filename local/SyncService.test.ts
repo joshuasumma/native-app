@@ -12,6 +12,7 @@ import {
   SYNC_VERSION,
   updatePlanning,
   updateProject,
+  updateSlot,
   updateTask,
 } from "daex-core";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
@@ -84,6 +85,12 @@ async function phone({ withSignal = false } = {}) {
 const open = (server: TestServer, id: string) => ({
   ...server.task(id),
   role: "OWNER" as const,
+});
+
+/** As the interface plans a task for a day */
+const planned = (day: string) => ({
+  ...{ type: "taskSchedule", title: "", timeZone: "" },
+  ...{ scheduleStart: day, scheduleEnd: day },
 });
 
 const phones: Awaited<ReturnType<typeof phone>>[] = [];
@@ -397,10 +404,48 @@ describe("SyncService", () => {
     expect(await sync.status()).toMatchObject({ waiting: 0, rejected: 2 });
   });
 
+  it("shows the same day on both sides", async () => {
+    const { connect, sync, create, ask, adopted } = await newPhone();
+    const id = await create("A");
+    const day = "2026-12-28T00:00:00.000Z";
+    await ask("createScheduleItemNote", { id, props: planned(day) });
+    await connect();
+    const [slot] = server.task(id).slots;
+    expect(slot).toMatchObject({ start: new Date(day), status: "OPEN" });
+
+    // Done for today in the browser
+    const there = { ...open(server, id) };
+    server.change(updateSlot(there, slot.id, { status: "FINISHED" }));
+    adopted.length = 0;
+    await sync.syncNow();
+    expect(adopted).toEqual([[id]]);
+    const [here] = await ask("getScheduleItems");
+    expect(here).toMatchObject({ id: slot.id, status: "FINISHED" });
+
+    const next = "2026-12-29T00:00:00.000Z";
+    const moved = { ...here, scheduleStart: next, scheduleEnd: next };
+    await ask("updateScheduleItem", { calendarItemId: slot.id, props: moved });
+    await ask("finishTask", { id });
+    await sync.syncNow();
+    expect(server.task(id).slots).toEqual([
+      {
+        ...{ id: slot.id, status: "FINISHED" },
+        ...{ start: new Date(next), end: new Date(next) },
+      },
+    ]);
+    await ask("restoreArchivedTask", { id });
+    await ask("deleteScheduleItemNote", { id, props: { id: slot.id } });
+    await sync.syncNow();
+    expect(server.task(id).slots).toEqual([]);
+    expect(await sync.status()).toMatchObject({ waiting: 0, rejected: 0 });
+  });
+
   it("gives another account copies, and the old one keeps its own", async () => {
     const { connect, sync, create, ask, titles } = await newPhone();
     const id = await create("A");
     await ask("createSubtasks", { id, data: { subtasks: [{ text: "S" }] } });
+    const day = "2026-12-28T00:00:00.000Z";
+    await ask("createScheduleItemNote", { id, props: planned(day) });
     server.change(createTasks([{ title: "Vom alten Konto" }], () => "s1"));
     server.change(finishTask(open(server, "s1")));
     await connect();
@@ -421,6 +466,8 @@ describe("SyncService", () => {
     const copy = server.open.find((t) => t.fields.title === "A")!;
     expect(copy).toMatchObject({ subtasks: [{ text: "S" }], archive: null });
     expect(old.task(id).fields.title).toBe("A");
+    expect(copy.slots).toMatchObject([{ start: new Date(day) }]);
+    expect(copy.slots[0].id).not.toBe(old.task(id).slots[0].id);
   });
 
   it("does not bring back what was deleted, from an old backup", async () => {
@@ -1171,8 +1218,11 @@ it.each(Array.from({ length: 25 }, (_, seed) => seed))(
       }
       const { id } = tasks[below(tasks.length)];
       const text = `w${++word}`;
-      const { subtasks } = await ask("getTask", { id });
+      const { subtasks, NoteScheduling } = await ask("getTask", { id });
       const [subtask] = subtasks;
+      const [slot] = NoteScheduling;
+      const day = `2027-01-0${1 + below(3)}T00:00:00.000Z`;
+      const plan = { scheduleStart: day, scheduleEnd: day };
       const update = (data: object) =>
         ask("updateTask", { id, data: { id, ...data } });
       const archived = await ask("getCompletedTasks", { startIndex: 0 });
@@ -1186,6 +1236,21 @@ it.each(Array.from({ length: 25 }, (_, seed) => seed))(
           ask("updateSubtask", { id, data: { id: subtask.id, text } }),
         () =>
           subtask && ask("deleteSubtasks", { id, data: { ids: [subtask.id] } }),
+        () => ask("createScheduleItemNote", { id, props: planned(day) }),
+        () => ask("createScheduleItemNote", { id, props: planned(day) }),
+        () =>
+          slot &&
+          ask("updateScheduleItemNote", {
+            id,
+            props: {
+              id: slot.id,
+              ...(below(2)
+                ? plan
+                : { status: below(2) ? "FINISHED" : "DISCARDED" }),
+            },
+          }),
+        () =>
+          slot && ask("deleteScheduleItemNote", { id, props: { id: slot.id } }),
         () => ask("finishTask", { id }),
         () => ask("deleteTask", { id }),
         () => archived[0] && ask("restoreArchivedTask", { id: archived[0].id }),
@@ -1201,8 +1266,8 @@ it.each(Array.from({ length: 25 }, (_, seed) => seed))(
     const sorted = (tasks: { id: string }[]) =>
       [...tasks].sort((a, b) => a.id.localeCompare(b.id));
     const expected = sorted(
-      server.open.map(({ id, fields, archive, subtasks }) => ({
-        ...{ id, archive, subtasks },
+      server.open.map(({ id, fields, archive, subtasks, slots }) => ({
+        ...{ id, archive, subtasks, slots },
         ...fields,
       })),
     );

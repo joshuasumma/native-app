@@ -175,6 +175,18 @@ export const MIGRATIONS: readonly string[] = [
     PRIMARY KEY (workspaceId, ownerId)
   );
   `,
+  `
+  CREATE TABLE slots (
+    id TEXT PRIMARY KEY,
+    workspaceId TEXT NOT NULL,
+    taskId TEXT NOT NULL REFERENCES tasks (id) ON DELETE CASCADE,
+    -- For a day: midnight UTC of the day in the user's calendar
+    startsAt TEXT NOT NULL,
+    endsAt TEXT NOT NULL,
+    status TEXT NOT NULL
+  );
+  CREATE INDEX slots_task ON slots (taskId);
+  `,
 ];
 
 export interface MigrateOptions {

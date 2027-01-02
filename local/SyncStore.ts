@@ -11,6 +11,7 @@ import {
   Planning,
   Project,
   ProjectState,
+  Slot,
   SYNC_PAGE,
   SyncAnswer,
   SyncOperation,
@@ -35,6 +36,7 @@ import {
   TaskRow,
   toRecord,
 } from "./SqliteStore";
+import { readSlots, writeSlots } from "./slotRows";
 
 /**
  * The device's side of the sync in the database: what is still to be sent, and
@@ -147,14 +149,20 @@ export interface SyncStoreOptions {
 
 const PLANNING = "planning.update";
 
+const given = (fields: object) =>
+  Object.fromEntries(
+    Object.entries(fields).filter(([, value]) => value !== undefined),
+  );
+
 /** An entry of the log as the server wants it, see operationOf in daex-core */
 function toMessage({ opId, taskId, action, createdAt, before, after }: LogRow) {
   const parts = [before, after].map((text) => {
-    const { subtaskId, ...rest } = JSON.parse(text ?? "{}");
-    return { subtaskId, rest };
+    const { subtaskId, slotId, ...rest } = JSON.parse(text ?? "{}");
+    return { part: { subtaskId, slotId }, rest };
   });
   const [had, wanted] = parts;
-  const subtaskId = had.subtaskId ?? wanted.subtaskId;
+  // Which part of a task it is about, if any
+  const part = { ...wanted.part, ...given(had.part) };
   if (isAboutProject(action)) {
     const { rest } = { rest: { ...had.rest, ...wanted.rest } };
     const names = PART_NAMES.filter((name) => name in rest);
@@ -191,8 +199,8 @@ function toMessage({ opId, taskId, action, createdAt, before, after }: LogRow) {
   }
   return {
     ...{ opId, taskId, action, at: createdAt },
-    ...(subtaskId && { subtaskId }),
-    ...(["task.update", "task.note", "subtask.update"].includes(action) && {
+    ...given(part),
+    ...((action.endsWith(".update") || action === "task.note") && {
       before: had.rest,
       after: wanted.rest,
     }),
@@ -571,11 +579,15 @@ export class SyncStore {
        WHERE taskId = ? AND workspaceId = ?`,
       [taskId, this.options.workspaceId],
     );
-    const { fields, createdAt, subtasks, archive } = task;
+    const { fields, createdAt, subtasks, slots, archive } = task;
     await this.log(db, taskId, "task.create", createdAt, fields);
     for (const { id, ...subtask } of subtasks) {
       const after = { subtaskId: id, ...subtask };
       await this.log(db, taskId, "subtask.create", subtask.createdAt, after);
+    }
+    for (const { id: slotId, ...slot } of slots) {
+      const after = { slotId, ...slot };
+      await this.log(db, taskId, "slot.create", createdAt, after);
     }
     if (archive) {
       const isFinished = archive.type === "COMPLETED";
@@ -842,6 +854,7 @@ export class SyncStore {
         isFinished: subtask.isFinished === 1,
         createdAt: new Date(subtask.createdAt),
       })),
+      slots: await readSlots(db, id),
     };
   }
 
@@ -905,7 +918,13 @@ export class SyncStore {
         );
       }
     }
-    if (!current || !sameSubtasks) return true;
+    const sameSlots =
+      JSON.stringify((current?.slots ?? []).map(slotContent)) ===
+      JSON.stringify(task.slots.map(slotContent));
+    if (!sameSlots) {
+      await writeSlots(db, this.options.workspaceId, id, task.slots);
+    }
+    if (!current || !sameSubtasks || !sameSlots) return true;
     const before = columnsOf(current.fields).values;
     return (
       JSON.stringify([before, current.archive]) !==
@@ -937,6 +956,7 @@ export class SyncStore {
         ...task,
         id,
         subtasks: task.subtasks.map((s) => ({ ...s, id: newId() })),
+        slots: task.slots.map((s) => ({ ...s, id: newId() })),
       });
       // So that emptying the trash finds them
       await db.run(
@@ -993,6 +1013,10 @@ export class SyncStore {
         ));
   }
 }
+
+const slotContent = ({ id, start, end, status }: Slot) => [
+  ...[id, start, end, status],
+];
 
 /** To tell whether anything is different; the order of these has no meaning */
 const contentOf = (project: ProjectState) => {

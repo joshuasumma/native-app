@@ -235,6 +235,42 @@ describe("LocalGateway", () => {
     });
     expect(await ask("deleteProject", { projectId })).toBe(projectId);
     expect(await ask("getProjects")).toHaveLength(1);
+    // The plan for the day, as the interface sends it
+    const today = "2027-01-02T00:00:00.000Z";
+    const { id } = await ask("createQuickTask");
+    const props = {
+      ...{ type: "taskSchedule", title: "", noteId: id, timeZone: "" },
+      ...{ scheduleStart: today, scheduleEnd: today },
+    };
+    const slot = await ask("createScheduleItemNote", { id, props });
+    expect(slot).toMatchObject({
+      noteId: id,
+      scheduleEnd: today,
+      recurrence: [],
+    });
+    // Twice is once
+    await ask("createScheduleItemNote", { id, props });
+    expect(await ask("getScheduleItems")).toEqual([slot]);
+    const calendarItemId = slot.id;
+    await ask("updateScheduleItem", {
+      calendarItemId,
+      props: { id: slot.id, status: "DISCARDED" },
+    });
+    const withTime = { ...slot, scheduleEnd: "2027-01-02T01:00:00.000Z" };
+    expect(
+      await ask("updateScheduleItemNote", { id, props: withTime }),
+    ).toEqual(withTime);
+    await ask("finishTask", { id });
+    expect(await ask("getScheduleItems")).toMatchObject([
+      { id: slot.id, noteId: null, archivedNoteId: id },
+    ]);
+    const back = await ask("restoreArchivedTask", { id });
+    expect(back.NoteScheduling).toEqual([withTime]);
+    expect((await ask("getTask", { id })).NoteScheduling).toEqual([withTime]);
+    await ask("deleteScheduleItem", { calendarItemId, props: { id: slot.id } });
+    const again = await ask("createScheduleItemNote", { id, props });
+    await ask("deleteScheduleItemNote", { id, props: again });
+    expect(await ask("getScheduleItems")).toEqual([]);
     expect([...covered].sort()).toEqual(Object.keys(PROTOCOL).sort());
   });
 
@@ -259,6 +295,8 @@ describe("LocalGateway", () => {
     "constructor",
     "createTaskAccessInvitation",
     "startNoteTimer",
+    // An appointment
+    "createScheduleItem",
     undefined,
     7,
   ])("does not carry out %s", async (event) => {

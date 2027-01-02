@@ -2,6 +2,7 @@ import {
   AreaChange,
   byPosition,
   Change,
+  changeSlots,
   changeProject,
   changeSubtasks,
   ChangeTimes,
@@ -19,6 +20,7 @@ import {
   mergeProjectOperation,
   NEW_PLANNING,
   NEW_TASK,
+  NO_TIMES,
   parseOperation,
   parseSyncRequest,
   PlanningChange,
@@ -153,7 +155,7 @@ export class TestServer {
   }
 
   private timesOf(id: string) {
-    return this.times.get(id) ?? { fields: {}, subtasks: {} };
+    return this.times.get(id) ?? { ...NO_TIMES };
   }
 
   private put(id: string, task: TaskState | "gone") {
@@ -283,6 +285,10 @@ export class TestServer {
       const now = this.now();
       if ("subtaskId" in change) {
         times.subtasks = { ...times.subtasks, [change.subtaskId]: now };
+      } else if ("slotId" in change) {
+        if (change.action === "slot.update") {
+          times.slots = { ...times.slots, [change.slotId]: now };
+        }
       } else if ("after" in change) {
         const names = Object.keys(change.after) as (keyof TaskFields)[];
         times.fields = {
@@ -301,7 +307,7 @@ export class TestServer {
         id: change.taskId,
         fields: { ...NEW_TASK, ...change.after },
         ...{ createdAt: change.createdAt ?? now, updatedAt: now },
-        ...{ archive: null, subtasks: [] },
+        ...{ archive: null, subtasks: [], slots: [] },
       };
     }
     if (!task || task === "gone") throw new Error("No task");
@@ -324,7 +330,11 @@ export class TestServer {
       case "task.restore":
         return { ...task, archive: null };
       default:
-        return { ...task, subtasks: changeSubtasks(task.subtasks, change) };
+        return {
+          ...task,
+          subtasks: changeSubtasks(task.subtasks, change),
+          slots: changeSlots(task.slots, change),
+        };
     }
   }
 
@@ -417,6 +427,7 @@ export class TestServer {
     this.times.set(id, {
       fields: { ...times.fields, ...result.times.fields },
       subtasks: { ...times.subtasks, ...result.times.subtasks },
+      slots: { ...times.slots, ...result.times.slots },
     });
     return { opId, rejected: null };
   }
