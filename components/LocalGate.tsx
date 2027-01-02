@@ -10,7 +10,14 @@ import {
   Text,
   View,
 } from "react-native";
-import { Button, Card, Input, Page, useTheme } from "@/components/ui";
+import {
+  Button,
+  Card,
+  Input,
+  Page,
+  PasswordInput,
+  useTheme,
+} from "@/components/ui";
 import { pickTextFile } from "@/local/expoFolders";
 import {
   importInto,
@@ -113,7 +120,11 @@ export function LocalGate({
 function ScreenView({ screen }: { screen: Screen }) {
   const { title, text, recoveryKey, input, actions, error } = screen;
   const [typed, setTyped] = useState("");
+  const [repeated, setRepeated] = useState("");
   const { styles } = useTheme();
+  const submit = () => {
+    if (typed.trim()) input?.submit(typed, repeated);
+  };
   // With an input "Weiter" is the main action. With a new key it is the last
   // one: going on once the key is safe
   const main = input ? -1 : recoveryKey ? (actions?.length ?? 0) - 1 : 0;
@@ -140,21 +151,38 @@ function ScreenView({ screen }: { screen: Screen }) {
         {error && <Text style={styles.error}>{error}</Text>}
         {input && (
           <>
-            <Input
-              value={typed}
-              onChangeText={setTyped}
-              placeholder={input.label}
-              accessibilityLabel={input.label}
-              autoCapitalize="characters"
-              autoCorrect={false}
-              autoComplete="off"
-              importantForAutofill="no"
-              multiline
-            />
+            {input.password ? (
+              <PasswordInput
+                label={input.label}
+                value={typed}
+                onChangeText={setTyped}
+                onSubmit={input.repeat ? undefined : submit}
+              />
+            ) : (
+              <Input
+                value={typed}
+                onChangeText={setTyped}
+                placeholder={input.label}
+                accessibilityLabel={input.label}
+                autoCapitalize="characters"
+                autoCorrect={false}
+                autoComplete="off"
+                importantForAutofill="no"
+                multiline
+              />
+            )}
+            {input.repeat && (
+              <PasswordInput
+                label={input.repeat}
+                value={repeated}
+                onChangeText={setRepeated}
+                onSubmit={submit}
+              />
+            )}
             <Button
-              label="Weiter"
+              label={input.repeat ? "Passwort festlegen" : "Weiter"}
               disabled={!typed.trim()}
-              onPress={() => input.submit(typed)}
+              onPress={submit}
             />
           </>
         )}

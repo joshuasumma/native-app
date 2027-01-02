@@ -1,6 +1,7 @@
 import React, { useCallback, useEffect, useState } from "react";
 import { Alert, Pressable, Text, View } from "react-native";
 import { SyncSection } from "@/components/SyncSection";
+import { PasswordSection } from "@/components/PasswordSection";
 import { Button, Card, Page, useTheme } from "@/components/ui";
 import { BackupStatus } from "@/local/BackupService";
 import { GRACE_CHOICES } from "@/local/lock";
@@ -134,6 +135,7 @@ export function BackupScreen({
           ))}
         </View>
         <Button light label="Jetzt sperren" disabled={busy} onPress={onLock} />
+        <PasswordSection password={session.password} />
       </Card>
     </Page>
   );

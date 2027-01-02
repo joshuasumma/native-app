@@ -43,6 +43,12 @@ export interface Session {
   onAdopted: (listener: ((adopted: Adopted) => void) | null) => void;
   lock: LockTimer;
   setGraceMinutes: (minutes: number) => Promise<void>;
+  /** To unlock on this device, next to the biometrics */
+  password: {
+    exists: () => Promise<boolean>;
+    set: (password: string) => Promise<void>;
+    remove: () => Promise<void>;
+  };
   /** For locking: nothing reads the database afterwards */
   close: () => Promise<void>;
 }
@@ -76,6 +82,11 @@ export async function startSession(
     setGraceMinutes: async (minutes) => {
       await store.setSetting("lock.graceMinutes", String(minutes));
       lock.minutes = minutes;
+    },
+    password: {
+      exists: () => vault.hasPassword(),
+      set: (password) => vault.setPassword(key, password),
+      remove: () => vault.removePassword(),
     },
     close: () => {
       sync.stop();

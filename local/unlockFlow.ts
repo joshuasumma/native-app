@@ -1,6 +1,6 @@
 import { DaexExport, parseExport } from "daex-core";
 import { Database } from "./database";
-import { KeyVault } from "./keys";
+import { KeyVault, MIN_PASSWORD_LENGTH, PasswordUnlock } from "./keys";
 
 /**
  * The way from the start to the open database: setting up, unlocking, and every
@@ -13,7 +13,14 @@ export interface Screen {
   text: string;
   // Written down by the user and typed back
   recoveryKey?: string;
-  input?: { label: string; submit: (typed: string) => Promise<void> };
+  input?: {
+    label: string;
+    // Hidden while it is typed
+    password?: boolean;
+    // The label of a second field, for a new password
+    repeat?: string;
+    submit: (typed: string, repeated?: string) => Promise<void>;
+  };
   actions?: { label: string; run: () => Promise<void> }[];
   error?: string;
 }
@@ -42,8 +49,38 @@ const BACKUP_ERRORS = {
   damaged: "Die Sicherung ist beschädigt.",
 };
 
+/** What is wrong with a new password, for the user; null if nothing is */
+export function passwordProblem(
+  typed: string,
+  repeated: string,
+): string | null {
+  if (typed.length < MIN_PASSWORD_LENGTH) {
+    return `Nimm mindestens ${MIN_PASSWORD_LENGTH} Zeichen.`;
+  }
+  return typed === repeated ? null : "Die beiden Passwörter sind verschieden.";
+}
+
+type NoPassword = Exclude<PasswordUnlock, { key: string }>;
+
+const passwordError = (result: NoPassword) =>
+  result.reason === "wait"
+    ? `Zu viele falsche Versuche. Versuche es in ${waitText(result.seconds)} wieder.`
+    : result.reason === "none"
+      ? "Das Passwort hat die Daten nicht geöffnet."
+      : "Das Passwort stimmt nicht.";
+
+const waitText = (seconds: number) =>
+  seconds < 60
+    ? `${seconds} Sekunden`
+    : seconds <= 90
+      ? "einer Minute"
+      : `${Math.ceil(seconds / 60)} Minuten`;
+
 export function unlockFlow(ports: FlowPorts) {
   const { vault, openDatabase, show, enter } = ports;
+  // The biometrics have no entry for the database any more
+  let lostBiometrics = false;
+  let usesPassword = false;
 
   /** Every failure ends on a screen that offers to start again */
   async function attempt(work: () => Promise<void>): Promise<void> {
@@ -126,7 +163,7 @@ export function unlockFlow(ports: FlowPorts) {
         if (!sure) return begin();
         await vault.startOver();
       }
-      const { database, key } = await vault.restore(
+      const { database, key, biometrics } = await vault.restore(
         opened.secret,
         async (key) => {
           const database = await openDatabase(key);
@@ -139,7 +176,47 @@ export function unlockFlow(ports: FlowPorts) {
           return database;
         },
       );
-      await enter(database, key);
+      await finish(database, key, biometrics);
+    });
+  }
+
+  /** Without biometrics the recovery key would be needed every time */
+  async function finish(
+    database: Database,
+    key: string,
+    biometrics: boolean,
+  ): Promise<void> {
+    if (biometrics || (await vault.hasPassword())) return enter(database, key);
+    offerPassword(database, key);
+  }
+
+  function offerPassword(
+    database: Database,
+    key: string,
+    error?: string,
+  ): void {
+    show({
+      title: "Passwort zum Entsperren",
+      text: "DAEX lässt sich hier gerade nicht mit Biometrie öffnen. Mit einem eigenen Passwort brauchst du den langen Wiederherstellungsschlüssel nicht bei jedem Öffnen. Es gilt nur auf diesem Gerät; für Sicherungen und falls du es vergisst, bleibt der Schlüssel nötig.",
+      error,
+      input: {
+        label: "Neues Passwort",
+        password: true,
+        repeat: "Passwort wiederholen",
+        submit: (typed, repeated = "") =>
+          attempt(async () => {
+            const problem = passwordProblem(typed, repeated);
+            if (problem) return offerPassword(database, key, problem);
+            await vault.setPassword(key, typed);
+            await enter(database, key);
+          }),
+      },
+      actions: [
+        {
+          label: "Ohne Passwort weiter",
+          run: () => attempt(() => enter(database, key)),
+        },
+      ],
     });
   }
 
@@ -147,7 +224,7 @@ export function unlockFlow(ports: FlowPorts) {
     const setup = await vault.prepareSetup();
     newKey(
       "Dein Wiederherstellungsschlüssel",
-      "Sichere ihn außerhalb dieses Geräts: aufschreiben, ausdrucken oder in einen Passwortmanager legen. Ohne ihn und ohne Biometrie sind deine Aufgaben verloren. Er wird nur bei der Einrichtung angezeigt.",
+      "Er ist dein Zugang für den Notfall: wenn Biometrie oder Passwort nicht mehr gehen, und um Sicherungen einzuspielen. Sichere ihn außerhalb dieses Geräts: aufschreiben, ausdrucken oder in einen Passwortmanager legen. Zurücksetzen kann ihn niemand, und er wird nur bei der Einrichtung angezeigt.",
       setup.recoveryKey,
       (typed) => setup.confirm(typed, openDatabase),
     );
@@ -157,9 +234,11 @@ export function unlockFlow(ports: FlowPorts) {
     title: string,
     text: string,
     recoveryKey: string,
-    confirm: (
-      typed: string,
-    ) => Promise<{ database: Database; key: string } | null>,
+    confirm: (typed: string) => Promise<{
+      database: Database;
+      key: string;
+      biometrics: boolean;
+    } | null>,
   ): void {
     show({
       title,
@@ -194,7 +273,7 @@ export function unlockFlow(ports: FlowPorts) {
         submit: (typed) =>
           attempt(async () => {
             const done = await confirm(typed);
-            if (done) return enter(done.database, done.key);
+            if (done) return finish(done.database, done.key, done.biometrics);
             prove(again, confirm, "Das stimmt nicht überein.");
           }),
       },
@@ -212,28 +291,77 @@ export function unlockFlow(ports: FlowPorts) {
     return attempt(async () => {
       const result = await vault.unlockWithBiometrics();
       if (result.key !== null) return open(result.key);
+      lostBiometrics = result.reason === "none";
+      usesPassword = await vault.hasPassword();
+      if (usesPassword) return askForPassword();
       locked(
-        result.reason === "none"
+        lostBiometrics
           ? "Die Biometrie kann die Daten nicht öffnen. Gib den Wiederherstellungsschlüssel ein."
           : undefined,
       );
     });
   }
 
+  function askForPassword(error?: string): void {
+    show({
+      title: "DAEX ist gesperrt",
+      text: "Gib dein Passwort ein.",
+      error,
+      input: {
+        label: "Passwort",
+        password: true,
+        submit: (typed) =>
+          attempt(async () => {
+            const result = await vault.unlockWithPassword(typed);
+            if (result.key === null) return wrongPassword(result);
+            // E.g. after a new fingerprint
+            if (lostBiometrics) await vault.enableBiometrics(result.key);
+            await open(result.key);
+          }),
+      },
+      actions: [
+        ...(lostBiometrics
+          ? []
+          : [{ label: "Mit Biometrie entsperren", run: biometrics }]),
+        { label: "Passwort vergessen", run: async () => locked() },
+      ],
+    });
+  }
+
+  function wrongPassword(result: NoPassword): void {
+    if (result.reason === "none") {
+      usesPassword = false;
+      return locked(
+        "Das Passwort gilt hier nicht mehr. Gib den Wiederherstellungsschlüssel ein.",
+      );
+    }
+    askForPassword(passwordError(result));
+  }
+
+  /** With the recovery key: without a password, or if it is forgotten */
   function locked(error?: string): void {
     show({
       title: "DAEX ist gesperrt",
-      text: "Entsperre mit Biometrie oder mit dem Wiederherstellungsschlüssel. Nach dem Schlüssel fragt das Gerät eventuell noch einmal nach der Biometrie, um sie wieder einzurichten.",
+      text: usesPassword
+        ? "Öffne DAEX mit dem Wiederherstellungsschlüssel. Ein neues Passwort legst du danach unter „Sicherung, Sync und Sperre“ fest."
+        : "Entsperre mit Biometrie oder mit dem Wiederherstellungsschlüssel. Nach dem Schlüssel fragt das Gerät eventuell noch einmal nach der Biometrie, um sie wieder einzurichten.",
       error,
       input: { label: "Wiederherstellungsschlüssel", submit: recover },
-      actions: [{ label: "Mit Biometrie entsperren", run: biometrics }],
+      actions: [
+        usesPassword
+          ? { label: "Zurück", run: async () => askForPassword() }
+          : { label: "Mit Biometrie entsperren", run: biometrics },
+      ],
     });
   }
 
   function recover(typed: string): Promise<void> {
     return attempt(async () => {
       const result = await vault.unlockWithRecoveryKey(typed);
-      if (result.key !== null) return open(result.key);
+      if (result.key !== null) {
+        const database = await openDatabase(result.key);
+        return finish(database, result.key, result.biometrics);
+      }
       locked(
         result.reason === "typo"
           ? "Darin steckt ein Tippfehler."
@@ -242,11 +370,24 @@ export function unlockFlow(ports: FlowPorts) {
     });
   }
 
-  function lostRecord(error?: string): void {
+  async function lostRecord(error?: string): Promise<void> {
+    const hasPassword = await vault.hasPassword();
     show({
       title: "Ein Teil der Schlüsseldaten fehlt",
-      text: "Mit Biometrie lassen sich deine Aufgaben vielleicht noch öffnen. Du bekommst dann einen neuen Wiederherstellungsschlüssel.",
+      text: `Mit Biometrie${hasPassword ? " oder deinem Passwort" : ""} lassen sich deine Aufgaben vielleicht noch öffnen. Du bekommst dann einen neuen Wiederherstellungsschlüssel.`,
       error,
+      ...(hasPassword && {
+        input: {
+          label: "Passwort",
+          password: true,
+          submit: (typed: string) =>
+            attempt(async () => {
+              const result = await vault.unlockWithPassword(typed);
+              if (result.key !== null) return renew(result.key);
+              await lostRecord(passwordError(result));
+            }),
+        },
+      }),
       actions: [
         { label: "Mit Biometrie öffnen", run: repair },
         { label: "Sicherung einspielen", run: restore },
@@ -261,18 +402,22 @@ export function unlockFlow(ports: FlowPorts) {
       if (result.key === null) {
         return lostRecord("Die Biometrie hat die Daten nicht geöffnet.");
       }
-      const { key } = result;
-      const renewal = await vault.prepareNewRecoveryKey(key);
-      newKey(
-        "Neuer Wiederherstellungsschlüssel",
-        "Der alte gilt nicht mehr. Schreibe den neuen auf.",
-        renewal.recoveryKey,
-        async (typed) => {
-          const done = await renewal.confirm(typed, openDatabase);
-          return done && { database: done.database, key };
-        },
-      );
+      await renew(result.key);
     });
+  }
+
+  async function renew(key: string): Promise<void> {
+    const renewal = await vault.prepareNewRecoveryKey(key);
+    newKey(
+      "Neuer Wiederherstellungsschlüssel",
+      "Der alte gilt nicht mehr. Schreibe den neuen auf.",
+      renewal.recoveryKey,
+      async (typed) => {
+        const done = await renewal.confirm(typed, openDatabase);
+        // However it was opened, it still can be
+        return done && { database: done.database, key, biometrics: true };
+      },
+    );
   }
 
   async function startOver(): Promise<void> {

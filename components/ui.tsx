@@ -255,6 +255,33 @@ export function Input({
   );
 }
 
+export function PasswordInput({
+  label,
+  value,
+  onChangeText,
+  onSubmit,
+}: {
+  label: string;
+  value: string;
+  onChangeText: (text: string) => void;
+  onSubmit?: () => void;
+}) {
+  return (
+    <Input
+      value={value}
+      onChangeText={onChangeText}
+      placeholder={label}
+      accessibilityLabel={label}
+      secureTextEntry
+      autoCapitalize="none"
+      autoCorrect={false}
+      autoComplete="off"
+      importantForAutofill="no"
+      onSubmitEditing={onSubmit}
+    />
+  );
+}
+
 export function Button({
   label,
   onPress,

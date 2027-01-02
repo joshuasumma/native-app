@@ -7,7 +7,8 @@ import {
 /**
  * The database key (decision 0015): random, and kept twice. Once behind
  * biometrics in the keystore, and once encrypted with the recovery key that
- * only the user has. A lost keystore entry looks like one that never existed,
+ * only the user has. If they want, a third time behind a password that works on
+ * this device only (decision 0021). A lost keystore entry looks like one that never existed,
  * so whether there is a database is recorded separately, and a new key is only
  * ever made when there is none.
  */
@@ -36,6 +37,21 @@ export interface KeyPorts {
     load(): Promise<string | null>;
     remove(): Promise<void>;
   };
+  /** The entry a password opens, on this device only */
+  password: {
+    exists(): Promise<boolean>;
+    /** Replaces the entry; if it fails, the old one stays */
+    save(password: string, value: string): Promise<void>;
+    /** Slow on purpose. Null if it is the wrong one */
+    load(password: string): Promise<string | null>;
+    /** With the tries */
+    remove(): Promise<void>;
+    /** What the vault notes about wrong ones, also across restarts */
+    tries: {
+      read(): Promise<string | null>;
+      write(value: string): Promise<void>;
+    };
+  };
   database: {
     exists(): Promise<boolean>;
     /** Out of the way, without deleting anything */
@@ -63,6 +79,18 @@ export type RecoveryUnlock =
   | { key: string; biometrics: boolean }
   // typo: cannot be a recovery key; wrong: not the one of this database
   | { key: null; reason: "typo" | "wrong" };
+
+export type PasswordUnlock =
+  | { key: string }
+  // none: there is no password for this database
+  | { key: null; reason: "wrong" | "none" }
+  // Too many wrong ones: not looked at
+  | { key: null; reason: "wait"; seconds: number };
+
+export const MIN_PASSWORD_LENGTH = 8;
+/** After this many wrong ones in a row every further one costs time */
+const FREE_TRIES = 5;
+const WAITS = [30, 60, 5 * 60, 15 * 60];
 
 interface VaultRecord {
   version: 1;
@@ -113,6 +141,24 @@ const parseRecord = (text: string | null): VaultRecord | null => {
   }
 };
 
+/** The same password from every keyboard */
+const normalized = (password: string) => password.normalize("NFKC");
+
+/** In seconds */
+const waitAfter = (failed: number) =>
+  failed < FREE_TRIES
+    ? 0
+    : WAITS[Math.min(failed - FREE_TRIES, WAITS.length - 1)];
+
+const parseTries = (text: string | null) => {
+  try {
+    const { failed, until } = JSON.parse(text ?? "{}");
+    return { failed: Number(failed) || 0, until: Number(until) || 0 };
+  } catch {
+    return { failed: 0, until: 0 };
+  }
+};
+
 /** What needs closing again if the setup fails after opening */
 interface Closable {
   close(): Promise<void>;
@@ -121,7 +167,10 @@ interface Closable {
 export class KeyVault {
   private last: Promise<unknown> = Promise.resolve();
 
-  constructor(private readonly ports: KeyPorts) {}
+  constructor(
+    private readonly ports: KeyPorts,
+    private readonly now: () => number = Date.now,
+  ) {}
 
   async status(): Promise<VaultStatus> {
     const [text, exists] = await Promise.all([
@@ -239,6 +288,7 @@ export class KeyVault {
     const record = await this.sealRecord(secret, bytes);
     // One of an earlier installation would hold another key
     await this.ports.biometrics.remove().catch(() => {});
+    await this.ports.password.remove().catch(() => {});
     await this.write({ ...record, ready: false });
     // From a setup that stopped here
     if (await this.ports.database.exists()) {
@@ -301,25 +351,92 @@ export class KeyVault {
    * key from working.
    */
   async unlockWithBiometrics(): Promise<BiometricUnlock> {
-    const status = await this.status();
-    const lostRecord =
-      status === "record-missing" && (await this.ports.database.exists());
-    if (status !== "locked" && !lostRecord) {
-      throw new Error(`Not possible now: the vault is ${status}`);
-    }
+    await this.demandDatabase();
     let key: string | null;
     try {
       key = await this.ports.biometrics.load();
     } catch {
       return { key: null, reason: "failed" };
     }
-    if (!isKey(key)) return { key: null, reason: "none" };
+    return key !== null && (await this.belongs(key))
+      ? { key }
+      : { key: null, reason: "none" };
+  }
+
+  hasPassword(): Promise<boolean> {
+    return this.ports.password.exists();
+  }
+
+  /** A new one, or another. Takes the key, so the database is open */
+  setPassword(key: string, password: string): Promise<void> {
+    return this.oneAtATime(async () => {
+      if (password.length < MIN_PASSWORD_LENGTH) {
+        throw new Error("The password is too short");
+      }
+      await this.demand("locked");
+      if (!(await this.belongs(key))) {
+        throw new Error("The stored key does not belong to this database");
+      }
+      await this.ports.password.save(normalized(password), key);
+      await this.noteTries(0);
+    });
+  }
+
+  removePassword(): Promise<void> {
+    return this.oneAtATime(() => this.ports.password.remove());
+  }
+
+  unlockWithPassword(typed: string): Promise<PasswordUnlock> {
+    return this.oneAtATime(async () => {
+      await this.demandDatabase();
+      if (!(await this.ports.password.exists())) {
+        return { key: null, reason: "none" };
+      }
+      const { failed, until } = parseTries(
+        await this.ports.password.tries.read(),
+      );
+      const wait = waitAfter(failed) * 1000;
+      const left = until - this.now();
+      if (wait && left > 0) {
+        // A clock that was turned back must not make it longer
+        if (left > wait) await this.noteTries(failed);
+        const seconds = Math.ceil(Math.min(left, wait) / 1000);
+        return { key: null, reason: "wait", seconds };
+      }
+      // Counted before it is known: closing the app in between saves nothing
+      await this.noteTries(failed + 1);
+      const key = await this.ports.password.load(normalized(typed));
+      if (key === null) return { key: null, reason: "wrong" };
+      await this.noteTries(0);
+      return (await this.belongs(key))
+        ? { key }
+        : { key: null, reason: "none" };
+    });
+  }
+
+  private noteTries(failed: number) {
+    const until = this.now() + waitAfter(failed) * 1000;
+    return this.ports.password.tries.write(JSON.stringify({ failed, until }));
+  }
+
+  /** Not one of an earlier installation, as far as that can be told */
+  private async belongs(key: string): Promise<boolean> {
+    if (!isKey(key)) return false;
     // Without the record, opening the database is the only check
     const record = parseRecord(await this.ports.record.read());
-    if (record && record.keyCheck !== (await this.check("key", fromHex(key)))) {
-      return { key: null, reason: "none" };
+    return (
+      !record || record.keyCheck === (await this.check("key", fromHex(key)))
+    );
+  }
+
+  /** Also without its record: what opens it may still be there */
+  private async demandDatabase() {
+    const status = await this.status();
+    const lostRecord =
+      status === "record-missing" && (await this.ports.database.exists());
+    if (status !== "locked" && !lostRecord) {
+      throw new Error(`Not possible now: the vault is ${status}`);
     }
-    return { key };
   }
 
   /** Also puts the key behind the biometrics again, e.g. a new fingerprint */
@@ -343,7 +460,7 @@ export class KeyVault {
     });
   }
 
-  /** To try again after the biometrics could not be set up */
+  /** To try again after the biometrics could not be set up, or were lost */
   enableBiometrics(key: string): Promise<boolean> {
     return this.oneAtATime(() => this.remember(key));
   }

@@ -11,8 +11,15 @@ import { openOnce } from "./openOnce";
  */
 export const openEncryptedDatabase = openOnce(open);
 
-/** A connection that has proven to be encrypted with this key */
-async function connect(name: string, key: string) {
+/**
+ * A connection that has proven to be encrypted with this key. It is the key
+ * itself, or a password in hex that SQLCipher derives the key from, slowly.
+ */
+export async function connect(
+  name: string,
+  key: string,
+  kind: "key" | "password" = "key",
+) {
   if (!/^[0-9a-f]{64}$/i.test(key)) throw new Error("Not a database key");
   // Its own: a shared connection that is open already ignores the key
   const db = await openDatabaseAsync(name, { useNewConnection: true });
@@ -24,7 +31,9 @@ async function connect(name: string, key: string) {
     close: () => db.closeAsync(),
   };
   try {
-    await connection.exec(`PRAGMA key = "x'${key}'"`);
+    await connection.exec(
+      kind === "key" ? `PRAGMA key = "x'${key}'"` : `PRAGMA key = '${key}'`,
+    );
     // A build without SQLCipher ignores the key without a word
     const [cipher] = await connection.all("PRAGMA cipher_version");
     if (!cipher) throw new Error("This build cannot encrypt the database");

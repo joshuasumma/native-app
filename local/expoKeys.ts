@@ -11,6 +11,7 @@ import { Directory, File } from "expo-file-system";
 import * as SecureStore from "expo-secure-store";
 import { defaultDatabaseDirectory } from "expo-sqlite";
 import { Platform } from "react-native";
+import { devicePassword } from "./expoPassword";
 import { KeyVault } from "./keys";
 
 const ENTRY = "daex.databaseKey";
@@ -98,6 +99,7 @@ export function deviceKeyVault(
       load: () => SecureStore.getItemAsync(ENTRY, options),
       remove: () => SecureStore.deleteItemAsync(ENTRY, options),
     },
+    password: devicePassword(databaseName),
     database: {
       exists: async () => file(databaseName).exists,
       setAside: async () => {

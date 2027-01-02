@@ -14,7 +14,7 @@ function setup(vault: Partial<Record<keyof KeyVault, unknown>>) {
   const importInto = vi.fn(async () => {});
   const share = vi.fn(async () => {});
   const flow = unlockFlow({
-    vault: vault as unknown as KeyVault,
+    vault: { hasPassword: async () => false, ...vault } as never as KeyVault,
     openDatabase,
     confirm,
     show: (screen) => screens.push(screen),
@@ -41,7 +41,7 @@ describe("unlockFlow", () => {
       prepareSetup: async () => ({
         recoveryKey: "KEY",
         confirm: async (typed: string) =>
-          typed === "KEY" ? { database } : null,
+          typed === "KEY" ? { database, biometrics: true } : null,
       }),
     });
     await flow.begin();
@@ -92,6 +92,61 @@ describe("unlockFlow", () => {
     },
   );
 
+  it("offers a password where there are no biometrics", async () => {
+    const setPassword = vi.fn(async () => {});
+    const { flow, screen, tap, entered } = setup({
+      status: status("locked"),
+      unlockWithBiometrics: async () => ({ key: null, reason: "none" }),
+      unlockWithRecoveryKey: async () => ({ key: "k", biometrics: false }),
+      setPassword,
+    });
+    await flow.begin();
+    await screen().input!.submit("KEY");
+    expect(entered).toEqual([]);
+    expect(screen().input).toMatchObject({ password: true });
+    await screen().input!.submit("kurz", "kurz");
+    expect(screen().error).toContain("8 Zeichen");
+    await screen().input!.submit("lang genug", "anders genug");
+    expect(screen().error).toContain("verschieden");
+    expect(setPassword).not.toHaveBeenCalled();
+    await screen().input!.submit("lang genug", "lang genug");
+    expect(setPassword).toHaveBeenCalledWith("k", "lang genug");
+    expect(entered).toEqual([{ key: "k" }]);
+
+    await flow.begin();
+    await screen().input!.submit("KEY");
+    await tap("Ohne Passwort weiter");
+    expect(entered).toHaveLength(2);
+  });
+
+  it("asks for the password first, and for the recovery key if it is forgotten", async () => {
+    const enableBiometrics = vi.fn(async () => true);
+    let answer: object = { key: null, reason: "wrong" };
+    const { flow, screen, tap, entered } = setup({
+      status: status("locked"),
+      hasPassword: async () => true,
+      unlockWithBiometrics: async () => ({ key: null, reason: "none" }),
+      unlockWithPassword: async () => answer,
+      enableBiometrics,
+    });
+    await flow.begin();
+    expect(screen().input!.label).toBe("Passwort");
+    await screen().input!.submit("falsch");
+    expect(screen().error).toContain("stimmt nicht");
+    answer = { key: null, reason: "wait", seconds: 60 };
+    await screen().input!.submit("falsch");
+    expect(screen().error).toContain("in einer Minute");
+
+    await tap("Passwort vergessen");
+    expect(screen().input!.label).toBe("Wiederherstellungsschlüssel");
+    await tap("Zurück");
+    answer = { key: "k" };
+    await screen().input!.submit("richtig");
+    expect(entered).toEqual([{ key: "k" }]);
+    // A new fingerprint works again from now on
+    expect(enableBiometrics).toHaveBeenCalledWith("k");
+  });
+
   it("starts over only after asking", async () => {
     const startOver = vi.fn(async () => {});
     const { flow, screen, tap, confirm } = setup({
@@ -131,6 +186,7 @@ describe("unlockFlow", () => {
       create: (key: string) => Promise<never>,
     ) => ({
       key: "new",
+      biometrics: true,
       database: await create("new"),
     }),
   });

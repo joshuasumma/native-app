@@ -24,6 +24,9 @@ function device() {
     enrolled: true,
     cancels: false,
     closed: 0,
+    password: null as { password: string; value: string } | null,
+    tries: null as string | null,
+    now: Date.parse("2027-01-02T12:00:00.000Z"),
   };
   const ports: KeyPorts = {
     random: async (bytes) => new Uint8Array(randomBytes(bytes)),
@@ -70,6 +73,21 @@ function device() {
       },
       remove: async () => void (state.entry = null),
     },
+    password: {
+      exists: async () => state.password !== null,
+      save: async (password, value) =>
+        void (state.password = { password, value }),
+      load: async (password) =>
+        state.password?.password === password ? state.password.value : null,
+      remove: async () => {
+        state.password = null;
+        state.tries = null;
+      },
+      tries: {
+        read: async () => state.tries,
+        write: async (value) => void (state.tries = value),
+      },
+    },
     database: {
       exists: async () => state.database !== null,
       setAside: async () => {
@@ -83,7 +101,7 @@ function device() {
     state.database = key;
     return { close: async () => void state.closed++ };
   };
-  return { state, ports, vault: new KeyVault(ports), create };
+  return { state, ports, vault: new KeyVault(ports, () => state.now), create };
 }
 
 const setUp = async () => {
@@ -387,6 +405,91 @@ describe("KeyVault", () => {
       expect(state.entry).toBe(key);
     },
   );
+
+  const PASSWORD = "richtig gut";
+
+  it("opens with a password of the user, next to the other ways", async () => {
+    const { vault, key, recoveryKey } = await setUp();
+    expect(await vault.hasPassword()).toBe(false);
+    expect(await vault.unlockWithPassword(PASSWORD)).toEqual({
+      key: null,
+      reason: "none",
+    });
+    await expect(vault.setPassword(key, "kurz")).rejects.toThrow("short");
+    await expect(vault.setPassword("0".repeat(64), PASSWORD)).rejects.toThrow(
+      "does not belong",
+    );
+    await vault.setPassword(key, PASSWORD);
+    expect(await vault.hasPassword()).toBe(true);
+    expect(await vault.unlockWithPassword(PASSWORD)).toEqual({ key });
+    expect(await vault.unlockWithPassword(PASSWORD + " ")).toEqual({
+      key: null,
+      reason: "wrong",
+    });
+    expect(await vault.unlockWithBiometrics()).toEqual({ key });
+    expect(await vault.unlockWithRecoveryKey(recoveryKey)).toMatchObject({
+      key,
+    });
+    await vault.removePassword();
+    expect(await vault.hasPassword()).toBe(false);
+  });
+
+  it("takes an umlaut the same from every keyboard", async () => {
+    const { vault, key } = await setUp();
+    await vault.setPassword(key, "sch\u00f6n lang");
+    expect(await vault.unlockWithPassword("scho\u0308n lang")).toEqual({ key });
+  });
+
+  it("makes guessing slow, also after a restart and with another clock", async () => {
+    const { state, ports, vault, key } = await setUp();
+    await vault.setPassword(key, PASSWORD);
+    // At the same time: none slips through uncounted
+    const first = await Promise.all(
+      Array.from({ length: 6 }, () => vault.unlockWithPassword("falsch")),
+    );
+    expect(
+      first.slice(0, 5).every((r) => "reason" in r && r.reason === "wrong"),
+    ).toBe(true);
+    expect(first[5]).toEqual({ key: null, reason: "wait", seconds: 30 });
+
+    const restarted = new KeyVault(ports, () => state.now);
+    expect(await restarted.unlockWithPassword(PASSWORD)).toMatchObject({
+      reason: "wait",
+    });
+    // Turned back a year: no longer than it would have been
+    state.now -= 365 * 86_400_000;
+    expect(await restarted.unlockWithPassword(PASSWORD)).toEqual({
+      ...{ key: null, reason: "wait", seconds: 30 },
+    });
+    state.now += 30_000;
+    expect(await restarted.unlockWithPassword("falsch")).toMatchObject({
+      reason: "wrong",
+    });
+    expect(await restarted.unlockWithPassword(PASSWORD)).toMatchObject({
+      seconds: 60,
+    });
+    state.now += 60_000;
+    expect(await restarted.unlockWithPassword(PASSWORD)).toEqual({ key });
+    // Forgotten after the right one
+    expect(await restarted.unlockWithPassword("falsch")).toMatchObject({
+      reason: "wrong",
+    });
+    expect(await restarted.unlockWithPassword(PASSWORD)).toEqual({ key });
+  });
+
+  it("does not keep a password over a new database", async () => {
+    const { state, vault, key, create, recoveryKey } = await setUp();
+    await vault.setPassword(key, PASSWORD);
+    const file = await vault.sealBackup(key, new Uint8Array([1]));
+    state.record = null;
+    // Without its record the password still opens it
+    expect(await vault.unlockWithPassword(PASSWORD)).toEqual({ key });
+    await vault.startOver();
+    const opened = await vault.openBackup(recoveryKey, file);
+    if (opened.data === null) throw new Error(opened.reason);
+    await vault.restore(opened.secret, create);
+    expect(await vault.hasPassword()).toBe(false);
+  });
 
   it("refuses a mistyped and a foreign recovery key", async () => {
     const { vault, recoveryKey } = await setUp();
