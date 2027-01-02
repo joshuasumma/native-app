@@ -11,6 +11,8 @@
     "lint": "expo lint",
     "test": "vitest run",
     "build:web": "node ./scripts/build-web.js",
+    "test-app:build": "node ./scripts/test-app.js build",
+    "test-app:update": "node ./scripts/test-app.js update",
     "postinstall": "node ./scripts/patch-webview.js",
     "eas-build-pre-install": "node ./scripts/eas-core-access.js"
   },
@@ -46,6 +48,7 @@
     "expo-status-bar": "~57.0.1",
     "expo-symbols": "~57.0.3",
     "expo-system-ui": "~57.0.4",
+    "expo-updates": "~57.0.29",
     "expo-web-browser": "~57.0.3",
     "react": "19.2.3",
     "react-dom": "19.2.3",

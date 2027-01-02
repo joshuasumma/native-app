@@ -1,4 +1,5 @@
 import { Ionicons } from "@expo/vector-icons";
+import * as Updates from "expo-updates";
 import React from "react";
 import {
   KeyboardAvoidingView,
@@ -100,6 +101,7 @@ const createStyles = (c: typeof LIGHT) =>
       lineHeight: 24,
       fontFamily: "OpenSans-Regular",
     },
+    small: { fontSize: 13, textAlign: "center" },
     key: {
       color: c.black,
       backgroundColor: c.brown150,
@@ -199,9 +201,22 @@ export function Page({
           keyboardShouldPersistTaps="handled"
         >
           {children}
+          <TestVersion />
         </ScrollView>
       </KeyboardAvoidingView>
     </SafeAreaView>
+  );
+}
+
+/** Which version the test app runs (app.config.js). Nothing in the real app */
+function TestVersion() {
+  const { styles } = useTheme();
+  if (!Updates.isEnabled) return null;
+  const at = Updates.createdAt?.toLocaleString("de-DE") ?? "unbekannt";
+  return (
+    <Text style={[styles.text, styles.small]}>
+      {`Testversion, Stand ${at}${Updates.isEmbeddedLaunch ? " (Installation)" : ""}`}
+    </Text>
   );
 }
 
