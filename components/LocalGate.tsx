@@ -4,17 +4,13 @@ import {
   ActivityIndicator,
   Alert,
   AppState,
-  KeyboardAvoidingView,
+  Image,
   Platform,
-  Pressable,
-  ScrollView,
   Share,
-  StyleSheet,
   Text,
-  TextInput,
   View,
 } from "react-native";
-import { SafeAreaView } from "react-native-safe-area-context";
+import { Button, Card, Input, Page, useTheme } from "@/components/ui";
 import { pickTextFile } from "@/local/expoFolders";
 import {
   importInto,
@@ -59,6 +55,7 @@ export function LocalGate({
   // The number gives every screen its own, empty input
   const [shown, setShown] = useState<{ screen: Screen; number: number }>();
   const [session, setSession] = useState<Session>();
+  const { styles } = useTheme();
 
   // Once: everything it gets stays the same
   const [flow] = useState(() => {
@@ -116,99 +113,60 @@ export function LocalGate({
 function ScreenView({ screen }: { screen: Screen }) {
   const { title, text, recoveryKey, input, actions, error } = screen;
   const [typed, setTyped] = useState("");
+  const { styles } = useTheme();
+  // With an input "Weiter" is the main action. With a new key it is the last
+  // one: going on once the key is safe
+  const main = input ? -1 : recoveryKey ? (actions?.length ?? 0) - 1 : 0;
 
   return (
-    <SafeAreaView style={styles.page}>
-      <KeyboardAvoidingView style={styles.fill} behavior="padding">
-        <ScrollView
-          contentContainerStyle={styles.content}
-          keyboardShouldPersistTaps="handled"
-        >
-          <Text style={styles.title}>{title}</Text>
-          <Text style={styles.text}>{text}</Text>
-          {recoveryKey && <Text style={styles.key}>{recoveryKey}</Text>}
-          {error && <Text style={styles.error}>{error}</Text>}
-          {input && (
-            <>
-              <TextInput
-                style={styles.input}
-                value={typed}
-                onChangeText={setTyped}
-                placeholder={input.label}
-                placeholderTextColor="#888"
-                accessibilityLabel={input.label}
-                autoCapitalize="characters"
-                autoCorrect={false}
-                autoComplete="off"
-                importantForAutofill="no"
-                multiline
-              />
-              <Button
-                label="Weiter"
-                disabled={!typed.trim()}
-                onPress={() => input.submit(typed)}
-              />
-            </>
-          )}
-          {actions?.map(({ label, run }) => (
-            <Button key={label} label={label} onPress={run} />
-          ))}
-        </ScrollView>
-      </KeyboardAvoidingView>
-    </SafeAreaView>
+    <Page>
+      <Image
+        source={require("../assets/images/logo.png")}
+        style={{
+          width: 96,
+          height: 96,
+          borderRadius: 20,
+          alignSelf: "center",
+        }}
+        resizeMode="contain"
+        accessible={false}
+      />
+      <Card>
+        <Text accessibilityRole="header" style={styles.title}>
+          {title}
+        </Text>
+        <Text style={styles.text}>{text}</Text>
+        {recoveryKey && <Text style={styles.key}>{recoveryKey}</Text>}
+        {error && <Text style={styles.error}>{error}</Text>}
+        {input && (
+          <>
+            <Input
+              value={typed}
+              onChangeText={setTyped}
+              placeholder={input.label}
+              accessibilityLabel={input.label}
+              autoCapitalize="characters"
+              autoCorrect={false}
+              autoComplete="off"
+              importantForAutofill="no"
+              multiline
+            />
+            <Button
+              label="Weiter"
+              disabled={!typed.trim()}
+              onPress={() => input.submit(typed)}
+            />
+          </>
+        )}
+        {actions?.map(({ label, run }, index) => (
+          <Button
+            key={label}
+            label={label}
+            light={index !== main}
+            onPress={run}
+          />
+        ))}
+      </Card>
+    </Page>
   );
 }
-
-export function Button({
-  label,
-  onPress,
-  disabled,
-}: {
-  label: string;
-  onPress: () => void;
-  disabled?: boolean;
-}) {
-  return (
-    <Pressable
-      accessibilityRole="button"
-      disabled={disabled}
-      onPress={onPress}
-      style={[styles.button, disabled && styles.disabled]}
-    >
-      <Text style={styles.buttonText}>{label}</Text>
-    </Pressable>
-  );
-}
-
-export const styles = StyleSheet.create({
-  page: { flex: 1, backgroundColor: "#151718" },
-  fill: { flex: 1 },
-  center: { alignItems: "center", justifyContent: "center" },
-  content: { flexGrow: 1, justifyContent: "center", padding: 24, gap: 16 },
-  title: { color: "#fff", fontSize: 22, fontWeight: "600" },
-  text: { color: "#ccc", fontSize: 16, lineHeight: 22 },
-  key: {
-    color: "#fff",
-    fontSize: 20,
-    lineHeight: 32,
-    fontFamily: "monospace",
-    textAlign: "center",
-  },
-  error: { color: "#ff8a80", fontSize: 15 },
-  input: {
-    borderWidth: 1,
-    borderColor: "#555",
-    borderRadius: 8,
-    padding: 12,
-    color: "#fff",
-    fontSize: 16,
-  },
-  button: {
-    backgroundColor: "#2f6f8f",
-    borderRadius: 8,
-    padding: 14,
-    alignItems: "center",
-  },
-  disabled: { opacity: 0.4 },
-  buttonText: { color: "#fff", fontSize: 16, fontWeight: "600" },
-});

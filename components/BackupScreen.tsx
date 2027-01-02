@@ -1,15 +1,7 @@
 import React, { useCallback, useEffect, useState } from "react";
-import {
-  Alert,
-  KeyboardAvoidingView,
-  Pressable,
-  ScrollView,
-  Text,
-  View,
-} from "react-native";
-import { SafeAreaView } from "react-native-safe-area-context";
-import { Button, styles } from "@/components/LocalGate";
+import { Alert, Pressable, Text, View } from "react-native";
 import { SyncSection } from "@/components/SyncSection";
+import { Button, Card, Page, useTheme } from "@/components/ui";
 import { BackupStatus } from "@/local/BackupService";
 import { GRACE_CHOICES } from "@/local/lock";
 import { Session } from "@/local/session";
@@ -25,6 +17,7 @@ export function BackupScreen({
   onClose: () => void;
 }) {
   const { backup } = session;
+  const { styles } = useTheme();
   const [grace, setGrace] = useState(session.lock.minutes);
   const [status, setStatus] = useState<BackupStatus>();
   const [busy, setBusy] = useState(false);
@@ -64,92 +57,84 @@ export function BackupScreen({
     );
 
   return (
-    <SafeAreaView style={styles.page}>
-      <KeyboardAvoidingView style={styles.fill} behavior="padding">
-        <ScrollView
-          contentContainerStyle={styles.content}
-          keyboardShouldPersistTaps="handled"
-        >
-          <Text style={styles.title}>Sicherung</Text>
+    <Page title="Sicherung, Sync und Sperre" onBack={onClose}>
+      <Card title="Sicherung">
+        <Text style={styles.text}>
+          Die Sicherung ist verschlüsselt. Zum Einspielen brauchst du deinen
+          Wiederherstellungsschlüssel. Lege sie nicht nur auf diesem Gerät ab.
+        </Text>
+        {status && (
           <Text style={styles.text}>
-            Die Sicherung ist verschlüsselt. Zum Einspielen brauchst du deinen
-            Wiederherstellungsschlüssel. Lege sie nicht nur auf diesem Gerät ab.
+            {status.lastAt
+              ? `Zuletzt gesichert: ${status.lastAt.toLocaleString("de-DE")}`
+              : "Noch nie gesichert."}
+            {status.changed && status.lastAt ? "\nSeitdem geändert." : ""}
+            {status.automatic === "on"
+              ? "\nAutomatische Kopie ist an."
+              : status.automatic === "unsupported"
+                ? "\nAutomatisch geht auf diesem Gerät nicht; DAEX erinnert dich."
+                : ""}
           </Text>
-          {status && (
-            <Text style={styles.text}>
-              {status.lastAt
-                ? `Zuletzt gesichert: ${status.lastAt.toLocaleString("de-DE")}`
-                : "Noch nie gesichert."}
-              {status.changed && status.lastAt ? "\nSeitdem geändert." : ""}
-              {status.automatic === "on"
-                ? "\nAutomatische Kopie ist an."
-                : status.automatic === "unsupported"
-                  ? "\nAutomatisch geht auf diesem Gerät nicht; DAEX erinnert dich."
-                  : ""}
-            </Text>
-          )}
-          {message && <Text style={styles.text}>{message}</Text>}
+        )}
+        {message && <Text style={styles.text}>{message}</Text>}
+        <Button
+          label="Sicherung speichern …"
+          disabled={busy}
+          onPress={() => run(() => backup.saveToFolder(), "Gesichert.")}
+        />
+        {status?.automatic === "off" && (
           <Button
-            label="Sicherung speichern …"
+            label="Automatisch in einen Ordner …"
+            light
             disabled={busy}
-            onPress={() => run(() => backup.saveToFolder(), "Gesichert.")}
+            onPress={() =>
+              run(() => backup.startAutomatic(), "Gesichert und eingerichtet.")
+            }
           />
-          {status?.automatic === "off" && (
-            <Button
-              label="Automatisch in einen Ordner …"
-              disabled={busy}
-              onPress={() =>
-                run(
-                  () => backup.startAutomatic(),
-                  "Gesichert und eingerichtet.",
-                )
-              }
-            />
-          )}
-          {status?.automatic === "on" && (
-            <Button
-              label="Automatische Kopie ausschalten"
-              disabled={busy}
-              onPress={() =>
-                run(() => backup.stopAutomatic(), "Ausgeschaltet.")
-              }
-            />
-          )}
+        )}
+        {status?.automatic === "on" && (
           <Button
-            label="Unverschlüsselt exportieren (JSON) …"
+            label="Automatische Kopie ausschalten"
+            light
             disabled={busy}
-            onPress={exportOpen}
+            onPress={() => run(() => backup.stopAutomatic(), "Ausgeschaltet.")}
           />
-          <SyncSection session={session} onBackup={refresh} />
-          <Text style={styles.title}>Sperre</Text>
-          <Text style={styles.text}>
-            DAEX sperrt, wenn du die App länger als so verlässt:
-          </Text>
-          <View style={{ flexDirection: "row", gap: 8 }}>
-            {GRACE_CHOICES.map((minutes) => (
-              <Pressable
-                key={minutes}
-                accessibilityRole="radio"
-                accessibilityState={{ checked: grace === minutes }}
-                onPress={() =>
-                  session.setGraceMinutes(minutes).then(() => setGrace(minutes))
-                }
-                style={[
-                  styles.button,
-                  { flex: 1, paddingHorizontal: 4 },
-                  grace !== minutes && styles.disabled,
-                ]}
-              >
-                <Text style={styles.buttonText}>
-                  {minutes === 0 ? "Sofort" : `${minutes} min`}
-                </Text>
-              </Pressable>
-            ))}
-          </View>
-          <Button label="Jetzt sperren" disabled={busy} onPress={onLock} />
-          <Button label="Schließen" disabled={busy} onPress={onClose} />
-        </ScrollView>
-      </KeyboardAvoidingView>
-    </SafeAreaView>
+        )}
+        <Button
+          label="Unverschlüsselt exportieren (JSON) …"
+          light
+          disabled={busy}
+          onPress={exportOpen}
+        />
+      </Card>
+      <SyncSection session={session} onBackup={refresh} />
+      <Card title="Sperre">
+        <Text style={styles.text}>
+          DAEX sperrt, wenn du die App länger als so verlässt:
+        </Text>
+        <View style={styles.choices}>
+          {GRACE_CHOICES.map((minutes) => (
+            <Pressable
+              key={minutes}
+              accessibilityRole="radio"
+              accessibilityState={{ checked: grace === minutes }}
+              onPress={() =>
+                session.setGraceMinutes(minutes).then(() => setGrace(minutes))
+              }
+              style={[
+                styles.button,
+                styles.choice,
+                grace !== minutes && styles.buttonLight,
+              ]}
+            >
+              <Text style={styles.buttonText}>
+                {minutes === 0 ? "Sofort" : `${minutes} min`}
+              </Text>
+            </Pressable>
+          ))}
+        </View>
+        <Button light label="Jetzt sperren" disabled={busy} onPress={onLock} />
+      </Card>
+    </Page>
   );
 }

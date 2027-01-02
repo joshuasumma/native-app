@@ -3,7 +3,7 @@ import Constants from "expo-constants";
 import * as Linking from "expo-linking";
 import React, { useCallback, useEffect, useRef, useState } from "react";
 import { Alert, Text, TextInput } from "react-native";
-import { Button, styles } from "@/components/LocalGate";
+import { Button, Card, Input, useTheme } from "@/components/ui";
 import { Session } from "@/local/session";
 import {
   ConnectProblem,
@@ -103,6 +103,7 @@ export function SyncSection({
   onBackup: () => void;
 }) {
   const { sync, backup } = session;
+  const { styles } = useTheme();
   const [status, setStatus] = useState<SyncStatus>();
   const [rejected, setRejected] = useState<RejectedChange[]>([]);
   const [form, showForm] = useState(kept);
@@ -205,8 +206,7 @@ export function SyncSection({
     contents(offer.toDevice, offer.areas.toDevice, offer.projects.toDevice);
 
   return (
-    <>
-      <Text style={styles.title}>Sync</Text>
+    <Card title="Sync">
       {status?.server ? (
         <>
           <Text style={styles.text}>
@@ -233,6 +233,7 @@ export function SyncSection({
           />
           <Button
             label="Vom Server trennen …"
+            light
             disabled={busy}
             onPress={disconnect}
           />
@@ -276,7 +277,7 @@ export function SyncSection({
             }
           </Text>
           <Button label="Verbinden" disabled={busy} onPress={connect} />
-          <Button label="Abbrechen" disabled={busy} onPress={cancel} />
+          <Button light label="Abbrechen" disabled={busy} onPress={cancel} />
         </>
       ) : form ? (
         <>
@@ -285,12 +286,10 @@ export function SyncSection({
               ? "Ein Konto legst du im Browser an, auf einem DAEX-Server. Gib seine Adresse ein. Danach kommst du hierher zurück."
               : "Melde dich im Browser an deinem DAEX-Server an und erzeuge dort in den Einstellungen unter „Verbundene Geräte“ einen Code. Ist dein Konto neu, bestätige vorher die E-Mail, falls eine kommt."}
           </Text>
-          <TextInput
-            style={styles.input}
+          <Input
             value={form.address}
             onChangeText={(address) => setForm({ ...form, address })}
             placeholder="Adresse, z. B. daex.example.org"
-            placeholderTextColor="#888"
             accessibilityLabel="Adresse des Servers"
             autoCapitalize="none"
             autoCorrect={false}
@@ -311,13 +310,11 @@ export function SyncSection({
             />
           ) : (
             <>
-              <TextInput
-                style={styles.input}
+              <Input
                 ref={codeInput}
                 value={form.code}
                 onChangeText={(code) => setForm({ ...form, code })}
                 placeholder="Code"
-                placeholderTextColor="#888"
                 accessibilityLabel="Code"
                 autoCapitalize="characters"
                 autoCorrect={false}
@@ -330,7 +327,7 @@ export function SyncSection({
               />
             </>
           )}
-          <Button label="Abbrechen" disabled={busy} onPress={cancel} />
+          <Button light label="Abbrechen" disabled={busy} onPress={cancel} />
         </>
       ) : (
         <>
@@ -349,6 +346,7 @@ export function SyncSection({
               />
               <Button
                 label="Neues Konto anlegen"
+                light
                 disabled={busy}
                 onPress={() =>
                   setForm({ step: "register", address: "", code: "" })
@@ -383,12 +381,13 @@ export function SyncSection({
           {rejected.some(({ isOnlyHere }) => !isOnlyHere) && (
             <Button
               label="Gesehen, Hinweise entfernen"
+              light
               disabled={busy}
               onPress={() => run(() => sync.dismissRejected())}
             />
           )}
         </>
       )}
-    </>
+    </Card>
   );
 }
